@@ -14,6 +14,7 @@
  * No pi imports here: the whole core is testable with plain `node --test`.
  */
 
+import { createHash } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -323,6 +324,7 @@ export function buildFtsQuery(input: string): string {
  */
 export function buildFallbackFtsQuery(raw: string): string | null {
   const tokens = raw
+    .replace(/\u0000/g, " ")
     .replace(/["'()*:^~]/g, " ")
     .split(/\s+/)
     .map((t) => t.trim())
@@ -454,7 +456,7 @@ function makeSnippet(highlighted: string, radiusBefore = 130, radiusAfter = 220)
 }
 
 interface SyncFileDetail {
-  status: "synced" | "rebuilt" | "unchanged";
+  status: "synced" | "rebuilt" | "unchanged" | "removed";
   turnsAdded: number;
   treeRecomputed: boolean;
 }
@@ -877,6 +879,7 @@ export class LogIndex {
         if (res.treeRecomputed) summary.treeRecomputes++;
         if (res.status === "synced") summary.synced.push(file);
         else if (res.status === "rebuilt") summary.rebuilt.push(file);
+        else if (res.status === "removed") summary.removed.push(file);
         else summary.skippedUnchanged++;
       } catch (e) {
         summary.errors.push({ file, error: (e as Error).message });
@@ -926,6 +929,7 @@ export class LogIndex {
         if (res.treeRecomputed) summary.treeRecomputes++;
         if (res.status === "synced") summary.synced.push(file);
         else if (res.status === "rebuilt") summary.rebuilt.push(file);
+        else if (res.status === "removed") summary.removed.push(file);
         else summary.skippedUnchanged++;
       } catch (e) {
         summary.errors.push({ file, error: (e as Error).message });
@@ -936,8 +940,8 @@ export class LogIndex {
     return summary;
   }
 
-  /** Sync one file. Returns "synced" | "rebuilt" | "unchanged". */
-  syncFile(filePath: string): "synced" | "rebuilt" | "unchanged" {
+  /** Sync one file. Returns "synced" | "rebuilt" | "unchanged" | "removed". */
+  syncFile(filePath: string): "synced" | "rebuilt" | "unchanged" | "removed" {
     return this.syncFileDetailed(filePath).status;
   }
 
@@ -948,7 +952,7 @@ export class LogIndex {
       st = fs.lstatSync(filePath);
     } catch {
       this.removeSessionForFile(filePath);
-      return { status: "rebuilt", turnsAdded: 0, treeRecomputed: false };
+      return { status: "removed", turnsAdded: 0, treeRecomputed: false };
     }
     if (st.isSymbolicLink() || !st.isFile()) {
       return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
@@ -958,38 +962,53 @@ export class LogIndex {
     }
 
     const mtimeMs = Math.floor(st.mtimeMs);
+    const ino = Number.isFinite(st.ino) ? Math.floor(st.ino) : null;
 
-    // Cheap lock-free fast path when file size and mtime match last indexed state.
+    // Cheap lock-free fast path when file size, mtime, and inode match last observed state.
+    // Compares st.size against fastRow.size (not parsed_bytes) so files with a stalled
+    // partial trailing line don't re-enter a write transaction on every delta sync.
     const fastRow = db
-      .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms FROM files WHERE path = ?")
+      .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms, ino FROM files WHERE path = ?")
       .get(filePath) as
-      | { size: number; parsed_bytes: number; parsed_lines: number; mtime_ms: number }
+      | { size: number; parsed_bytes: number; parsed_lines: number; mtime_ms: number; ino: number | null }
       | undefined;
-    if (fastRow && st.size === fastRow.parsed_bytes && mtimeMs === fastRow.mtime_ms) {
+    if (
+      fastRow &&
+      st.size === fastRow.size &&
+      mtimeMs === fastRow.mtime_ms &&
+      (fastRow.ino == null || ino === fastRow.ino)
+    ) {
       return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
     }
 
     // Serialize check + reset + ingest inside ONE BEGIN IMMEDIATE transaction (FIND-03).
     const detail = withImmediateTx(db, (): SyncFileDetail => {
       const row = db
-        .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms FROM files WHERE path = ?")
+        .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms, ino FROM files WHERE path = ?")
         .get(filePath) as
-        | { size: number; parsed_bytes: number; parsed_lines: number; mtime_ms: number }
+        | { size: number; parsed_bytes: number; parsed_lines: number; mtime_ms: number; ino: number | null }
         | undefined;
 
+      const inodeChanged = Boolean(row && row.ino != null && ino != null && ino !== row.ino);
       const needsRebuild =
         !row ||
+        inodeChanged ||
         st.size < row.parsed_bytes ||
         (st.size === row.parsed_bytes && mtimeMs !== row.mtime_ms);
 
-      if (row && !needsRebuild && st.size === row.parsed_bytes && mtimeMs === row.mtime_ms) {
+      if (
+        row &&
+        !needsRebuild &&
+        st.size === row.size &&
+        mtimeMs === row.mtime_ms
+      ) {
         return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
       }
 
       if (needsRebuild) {
         this.resetFileStateInTx(filePath, row ? this.sessionIdsForFile(filePath) : []);
         const buf = readWholeFile(filePath, st.size);
-        const res = this.ingestInTx(filePath, buf, 0, 0, st.size, mtimeMs);
+        const res = this.ingestInTx(filePath, buf, 0, 0, st.size, mtimeMs, ino);
         return {
           status: "rebuilt",
           turnsAdded: res.turnsAdded,
@@ -1019,6 +1038,7 @@ export class LogIndex {
         row!.parsed_lines,
         st.size,
         mtimeMs,
+        ino,
       );
       return {
         status: "synced",
@@ -1073,6 +1093,21 @@ export class LogIndex {
   }
 
   /**
+   * Ensure `candidateId` is not already owned by a different source file.
+   * If a user copied/duplicated a JSONL file inside sessionsDir, disambiguate
+   * deterministically by file path hash so neither file steals the other's
+   * turns or fails on UNIQUE(session_id, seq).
+   */
+  private resolveUniqueSessionIdInTx(candidateId: string, filePath: string): string {
+    const owner = this.db!
+      .prepare("SELECT file_path FROM sessions WHERE id = ?")
+      .get(candidateId) as { file_path: string } | undefined;
+    if (!owner || owner.file_path === filePath) return candidateId;
+    const suffix = createHash("sha256").update(filePath).digest("hex").slice(0, 8);
+    return `${candidateId}#${suffix}`;
+  }
+
+  /**
    * Core ingestion: walk complete lines in `buf` (which starts at
    * `baseOffset` in the file), starting at line index `startSeq`.
    * Must be invoked inside an active BEGIN IMMEDIATE transaction.
@@ -1084,11 +1119,12 @@ export class LogIndex {
     startSeq: number,
     fileSize: number,
     mtimeMs: number,
+    ino: number | null,
   ): { turnsAdded: number; treeRecomputed: boolean } {
     const db = this.db!;
     const lines = splitLines(buf);
     if (lines.length === 0 && buf.length === 0) {
-      this.updateFilesRow(filePath, fileSize, baseOffset, startSeq, mtimeMs);
+      this.updateFilesRow(filePath, fileSize, baseOffset, startSeq, mtimeMs, ino);
       return { turnsAdded: 0, treeRecomputed: false };
     }
 
@@ -1155,7 +1191,8 @@ export class LogIndex {
       const parsed: ParsedLine = parseLine(raw, { seq, prevEntryId, skipTruncate: true });
 
       if (parsed.ok && parsed.type === "session" && parsed.header && !sessionId) {
-        sessionId = parsed.header.id || deriveSessionIdFromFilename(filePath);
+        const rawId = parsed.header.id || deriveSessionIdFromFilename(filePath);
+        sessionId = this.resolveUniqueSessionIdInTx(rawId, filePath);
         this.upsertSessionHeader(filePath, { ...parsed.header, id: sessionId });
         sessionRowEnsured = true;
       }
@@ -1167,7 +1204,7 @@ export class LogIndex {
 
       if (parsed.ok && parsed.type !== "session") {
         if (!sessionId) {
-          sessionId = deriveSessionIdFromFilename(filePath);
+          sessionId = this.resolveUniqueSessionIdInTx(deriveSessionIdFromFilename(filePath), filePath);
         }
         if (!sessionRowEnsured) {
           db.prepare(
@@ -1220,7 +1257,11 @@ export class LogIndex {
       db.prepare(
         `UPDATE sessions SET
            name = COALESCE(?, name),
-           updated_at = COALESCE(?, updated_at),
+           updated_at = CASE
+             WHEN ? IS NULL THEN updated_at
+             WHEN updated_at IS NULL OR ? > updated_at THEN ?
+             ELSE updated_at
+           END,
            turns = turns + ?,
            user_msgs = user_msgs + ?,
            assistant_msgs = assistant_msgs + ?,
@@ -1229,6 +1270,8 @@ export class LogIndex {
          WHERE id = ?`,
       ).run(
         newName,
+        updatedTs,
+        updatedTs,
         updatedTs,
         turnsAdded,
         counts.user,
@@ -1245,7 +1288,7 @@ export class LogIndex {
       }
     }
 
-    this.updateFilesRow(filePath, fileSize, consumedBytes, seq, mtimeMs);
+    this.updateFilesRow(filePath, fileSize, consumedBytes, seq, mtimeMs, ino);
     return { turnsAdded, treeRecomputed };
   }
 
@@ -1349,17 +1392,19 @@ export class LogIndex {
     parsedBytes: number,
     parsedLines: number,
     mtimeMs: number,
+    ino: number | null,
   ): void {
     this.db!.prepare(
-      `INSERT INTO files (path, size, parsed_bytes, parsed_lines, mtime_ms, last_sync_ms)
-       VALUES (?, ?, ?, ?, ?, strftime('%s','now') * 1000)
+      `INSERT INTO files (path, size, parsed_bytes, parsed_lines, mtime_ms, ino, last_sync_ms)
+       VALUES (?, ?, ?, ?, ?, ?, strftime('%s','now') * 1000)
        ON CONFLICT(path) DO UPDATE SET
          size = excluded.size,
          parsed_bytes = excluded.parsed_bytes,
          parsed_lines = excluded.parsed_lines,
          mtime_ms = excluded.mtime_ms,
+         ino = excluded.ino,
          last_sync_ms = excluded.last_sync_ms`,
-    ).run(filePath, size, parsedBytes, parsedLines, mtimeMs);
+    ).run(filePath, size, parsedBytes, parsedLines, mtimeMs, ino);
   }
 
   // ---------- agent-facing queries ----------
@@ -1594,7 +1639,7 @@ export class LogIndex {
     sessionFallbackLimit?: number;
   }): SearchResult {
     this.ensureOpen();
-    const rawQuery = opts.query.trim();
+    const rawQuery = opts.query.replace(/\u0000/g, " ").trim();
     if (!rawQuery) {
       return {
         hits: [],
@@ -1675,8 +1720,13 @@ export class LogIndex {
           hits = [];
           effectiveQuery = "";
         } else {
-          hits = runFts(fallback);
-          effectiveQuery = fallback;
+          try {
+            hits = runFts(fallback);
+            effectiveQuery = fallback;
+          } catch {
+            hits = [];
+            effectiveQuery = "";
+          }
         }
       } else {
         throw err;
@@ -1773,23 +1823,28 @@ export class LogIndex {
     if (!this.isContainedSessionFile(sess.filePath, this.realSessionsRoot())) {
       throw new Error(`refusing to read session file outside sessionsDir: ${sess.filePath}`);
     }
-    const from = clampFiniteInt(opts.fromSeq, 1, 0, Number.MAX_SAFE_INTEGER);
-    const requestedTo =
+    const from = clampFiniteInt(opts.fromSeq, 0, 0, Number.MAX_SAFE_INTEGER);
+    const explicitTo =
       opts.toSeq !== undefined && Number.isFinite(opts.toSeq)
         ? Math.max(from, Math.floor(opts.toSeq))
-        : from + maxLines - 1;
-    const to = Math.min(requestedTo, from + maxLines - 1);
+        : undefined;
 
+    const queryArgs: SQLInputValue[] = [sess.id, from];
     let sql = `SELECT seq, entry_id AS entryId, ts, type, role,
                       is_on_active_branch AS isOnActiveBranch,
                       byte_offset AS byteOffset, byte_len AS byteLen
-               FROM turns WHERE session_id = ? AND seq >= ? AND seq <= ?`;
+               FROM turns WHERE session_id = ? AND seq >= ?`;
+    if (explicitTo !== undefined) {
+      sql += " AND seq <= ?";
+      queryArgs.push(explicitTo);
+    }
     if (opts.activeBranchOnly) {
       sql += " AND is_on_active_branch = 1";
     }
-    sql += " ORDER BY seq";
+    sql += " ORDER BY seq LIMIT ?";
+    queryArgs.push(maxLines);
 
-    const turnRows = this.db!.prepare(sql).all(sess.id, from, to) as Array<{
+    const turnRows = this.db!.prepare(sql).all(...queryArgs) as Array<{
       seq: number;
       entryId: string | null;
       ts: string | null;
@@ -1853,10 +1908,14 @@ export class LogIndex {
       fs.closeSync(fd);
     }
 
-    const firstReturned = lines.length > 0 ? lines[0].seq : from;
-    const lastReturned = lines.length > 0 ? lines[lines.length - 1].seq : to;
-    const hasMoreBefore = bounds?.minSeq != null && bounds.minSeq < firstReturned;
-    const hasMoreAfter = bounds?.maxSeq != null && bounds.maxSeq > lastReturned;
+    const hasMoreBefore =
+      bounds?.minSeq != null &&
+      (lines.length > 0 ? bounds.minSeq < lines[0].seq : bounds.minSeq < from);
+    const hasMoreAfter =
+      bounds?.maxSeq != null &&
+      (lines.length > 0
+        ? bounds.maxSeq > lines[lines.length - 1].seq
+        : explicitTo !== undefined && bounds.maxSeq > explicitTo);
 
     return {
       sessionId: sess.id,

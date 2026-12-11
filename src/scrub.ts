@@ -1,7 +1,7 @@
 /**
  * scrub.ts — conservative secret redaction for the derived index.
  *
- * Stance (see PLAN.md §1, FIXES.md): the SQLite/FTS index is a broad, automatic
+ * Stance (see README.md & docs/audit/FIXES.md): the SQLite/FTS index is a broad, automatic
  * copy of conversation text, so common secrets are redacted there BEFORE
  * truncation and BEFORE insertion into turns, turns_fts, and sessions metadata.
  * `sessions_read` stays verbatim (explicit read of the user's own source-of-truth file).

@@ -16,8 +16,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { LogIndex } from "../../hybrid/src/indexer.ts";
-import { createToolHandlers } from "../../hybrid/src/tools.ts";
+import { LogIndex } from "../../../src/indexer.ts";
+import { createToolHandlers } from "../../../src/tools.ts";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "audit-poc-d-"));
 const sessionsDir = path.join(tmpRoot, "sessions");

@@ -81,7 +81,7 @@ Stateless regex scrubbing has inherent blind spots, documented and *not* fixed b
 ## Development
 
 ```
-npm test        # 71 tests: indexer, parse, scrub, SQL guard, fallback, security regressions
+npm test        # 81 tests: indexer, parse, scrub, SQL guard, fallback, security regressions
 ```
 
 No build step — pi loads the TypeScript extension directly.

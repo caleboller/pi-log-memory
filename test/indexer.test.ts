@@ -452,3 +452,141 @@ test("healthy rebuild resets tables in place without unlinking the DB inode", as
     rmrf(tmp);
   }
 });
+
+test("partial trailing line stays unchanged on idle sync and inode replacement with larger file triggers rebuild", () => {
+  const tmp = mkTmpDir("plm-ino-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const proj = path.join(sessionsDir, "--ino--");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+  fs.mkdirSync(proj, { recursive: true });
+
+  const file = path.join(proj, "2026-01-01T00-00-00_ino1.jsonl");
+  const header = JSON.stringify({ type: "session", version: 3, id: "ino-1", timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" });
+  const m1 = JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:01:00Z", message: { role: "user", content: "original alpha token" } });
+  fs.writeFileSync(file, `${header}\n${m1}\n{"truncated": true`);
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    const first = index.syncAll();
+    assert.equal(first.rebuilt.length, 1);
+
+    // Second sync with unchanged partial tail must hit the unchanged fast path
+    const second = index.syncAll();
+    assert.equal(second.skippedUnchanged, 1);
+    assert.equal(second.synced.length, 0);
+
+    // Atomic replacement (new inode) with a LARGER file must rebuild instead of appending mid-file
+    const tmpReplacement = path.join(tmp, "replacement.jsonl");
+    const m1New = JSON.stringify({ type: "message", id: "r1", parentId: null, timestamp: "2026-01-01T00:02:00Z", message: { role: "user", content: "replaced omega token with much longer content than before" } });
+    const m2New = JSON.stringify({ type: "message", id: "r2", parentId: "r1", timestamp: "2026-01-01T00:03:00Z", message: { role: "assistant", content: "second replaced turn" } });
+    fs.writeFileSync(tmpReplacement, `${header}\n${m1New}\n${m2New}\n`);
+    fs.renameSync(tmpReplacement, file);
+
+    const third = index.syncAll();
+    assert.equal(third.errors.length, 0);
+    assert.equal(third.rebuilt.length, 1);
+    assert.equal(index.search({ query: "original" }).length, 0);
+    assert.equal(index.search({ query: "omega" }).length, 1);
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});
+
+test("readWindow activeBranchOnly skips large abandoned gaps and default fromSeq includes headerless seq 0", () => {
+  const tmp = mkTmpDir("plm-rw-edge-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const proj = path.join(sessionsDir, "--rw--");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+  fs.mkdirSync(proj, { recursive: true });
+
+  // Branched session with 60 abandoned turns between seq 1 and seq 62
+  const branchedFile = path.join(proj, "2026-01-01T00-00-00_gap.jsonl");
+  const lines = [
+    JSON.stringify({ type: "session", version: 3, id: "gap-sess", timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" }),
+    JSON.stringify({ type: "message", id: "root", parentId: null, timestamp: "2026-01-01T00:00:01Z", message: { role: "user", content: "root turn" } }),
+  ];
+  let prev = "root";
+  for (let i = 1; i <= 60; i++) {
+    const id = `ab-${i}`;
+    lines.push(JSON.stringify({ type: "message", id, parentId: prev, timestamp: "2026-01-01T00:01:00Z", message: { role: "user", content: `abandoned ${i}` } }));
+    prev = id;
+  }
+  lines.push(JSON.stringify({ type: "message", id: "act-2", parentId: "root", timestamp: "2026-01-01T00:02:00Z", message: { role: "user", content: "active after gap" } }));
+  fs.writeFileSync(branchedFile, lines.join("\n") + "\n");
+
+  // Headerless session where seq 0 is a real message turn
+  const headerlessFile = path.join(proj, "2026-01-01T00-00-01_nohdr.jsonl");
+  fs.writeFileSync(
+    headerlessFile,
+    JSON.stringify({ type: "message", id: "h0", parentId: null, timestamp: "2026-01-01T00:00:01Z", message: { role: "user", content: "seq zero turn" } }) + "\n",
+  );
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    index.syncAll();
+
+    const activeWin = index.readWindow({ sessionId: "gap-sess", activeBranchOnly: true, maxLines: 10 });
+    assert.deepEqual(
+      activeWin.lines.map((l) => l.entryId),
+      ["root", "act-2"],
+    );
+    assert.equal(activeWin.hasMoreBefore, false);
+    assert.equal(activeWin.hasMoreAfter, false);
+
+    const hdrlessWin = index.readWindow({ sessionId: "nohdr" });
+    assert.equal(hdrlessWin.lines.length, 1);
+    assert.equal(hdrlessWin.lines[0].seq, 0);
+    assert.equal(hdrlessWin.hasMoreBefore, false);
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});
+
+test("duplicate session IDs across files, monotonic updated_at, and NUL bytes in search queries are handled cleanly", () => {
+  const tmp = mkTmpDir("plm-dup-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const projA = path.join(sessionsDir, "--a--");
+  const projB = path.join(sessionsDir, "--b--");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+
+  const sharedHeader = JSON.stringify({ type: "session", version: 3, id: "dup-uuid", timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" });
+  const fileA = path.join(projA, "2026-01-01T00-00-00_a.jsonl");
+  const fileB = path.join(projB, "2026-01-01T00-00-00_b.jsonl");
+  fs.writeFileSync(
+    fileA,
+    sharedHeader + "\n" + JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-01-05T12:00:00Z", message: { role: "user", content: "copy one unique_alpha" } }) + "\n",
+  );
+  fs.writeFileSync(
+    fileB,
+    sharedHeader + "\n" + JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-01-05T12:00:00Z", message: { role: "user", content: "copy two unique_beta" } }) + "\n",
+  );
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    const sum = index.syncAll();
+    assert.equal(sum.errors.length, 0);
+    assert.equal(index.listSessions({}).length, 2);
+    assert.equal(index.search({ query: "unique_alpha" }).length, 1);
+    assert.equal(index.search({ query: "unique_beta" }).length, 1);
+
+    // Appending an entry with an older timestamp must not move updated_at backwards
+    fs.appendFileSync(
+      fileA,
+      JSON.stringify({ type: "message", id: "m2", parentId: "m1", timestamp: "2026-01-02T00:00:00Z", message: { role: "assistant", content: "older clock" } }) + "\n",
+    );
+    index.syncAll();
+    const sessA = index.listSessions({}).find((s) => s.filePath === fileA)!;
+    assert.equal(sessA.updatedAt, "2026-01-05T12:00:00Z");
+
+    // NUL bytes inside quoted FTS query must not throw uncaught
+    const nulRes = index.searchDetailed({ query: '"unique_alpha\u0000tail"' });
+    assert.ok(Array.isArray(nulRes.hits));
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});

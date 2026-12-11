@@ -534,6 +534,7 @@ test("FIND-07: tool outputs stay within 50 KB UTF-8 bytes & 2,000 lines and alwa
     assert.ok(rText.split("\n").length <= MAX_OUTPUT_LINES);
     const parsedRead = JSON.parse(rText);
     assert.equal(parsedRead.outputTruncated, true);
+    assert.equal(readRes.details?.lines, parsedRead.lines.length);
 
     const queryRes = await handlers.sessions_query({
       sql: "SELECT seq, content_text FROM turns",
@@ -544,6 +545,7 @@ test("FIND-07: tool outputs stay within 50 KB UTF-8 bytes & 2,000 lines and alwa
     assert.ok(qText.split("\n").length <= MAX_OUTPUT_LINES);
     const parsedQuery = JSON.parse(qText);
     assert.equal(parsedQuery.outputTruncated, true);
+    assert.equal(queryRes.details?.row_count, parsedQuery.rows.length);
   } finally {
     index.close();
     rmrf(tmp);

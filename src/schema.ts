@@ -5,7 +5,7 @@
  * rebuildable projection of them. Deleting the DB loses nothing.
  */
 
-export const SCHEMA_VERSION = "3";
+export const SCHEMA_VERSION = "4";
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS files (
@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS files (
   parsed_bytes  INTEGER NOT NULL,
   parsed_lines  INTEGER NOT NULL,
   mtime_ms      INTEGER NOT NULL,
+  ino           INTEGER,
   last_sync_ms  INTEGER NOT NULL
 );
 
@@ -133,6 +134,7 @@ export function populateSchemaInfo(db: {
     ["files", "parsed_bytes", "INTEGER (bytes fully consumed through last complete line)"],
     ["files", "parsed_lines", "INTEGER (lines consumed)"],
     ["files", "mtime_ms", "INTEGER"],
+    ["files", "ino", "INTEGER (source file inode for replacement detection)"],
     ["files", "last_sync_ms", "INTEGER"],
     ["index_meta", "key", "TEXT"],
     ["index_meta", "value", "TEXT"],

@@ -1398,11 +1398,12 @@ export class LogIndex {
   }
 
   /**
-   * Session-level BM25 rollup over relaxed per-term FTS queries. Queries each
-   * term with a dedicated per-term budget (preventing single-term spam from
-   * starving cross-turn multi-term sessions under a single LIMIT 250), then
-   * ranks sessions by exact Porter-stemmed term coverage, top-3 weighted BM25
-   * turn scores, and log-density boost.
+   * Session-level BM25 rollup over a relaxed OR query with starved-session
+   * rescue. Runs the joint OR query first (preserving SQLite's exact additive
+   * multi-term BM25 ranking on co-occurring turns), then uses the per-term
+   * coverage pass to rescue any multi-term sessions starved out of LIMIT 250
+   * by single-term spam, ranking sessions by Porter-stemmed term coverage,
+   * top-3 weighted BM25 turn scores, and log-density boost.
    */
   private searchSessionsFallback(
     rawQuery: string,
@@ -1414,112 +1415,134 @@ export class LogIndex {
     }
     const { query, terms, ftsTerms } = built;
     const db = this.db!;
-    const termsToCheck = Math.min(ftsTerms.length, 8);
-    const perTermLimit = termsToCheck === 1 ? 250 : Math.max(50, Math.ceil(250 / termsToCheck));
 
-    let turnSql = `SELECT bm25(turns_fts) AS rank,
+    const branchClause = opts.activeBranchOnly ? " AND t.is_on_active_branch = 1" : "";
+    const orSql = `SELECT bm25(turns_fts) AS rank,
                           t.session_id AS sessionId,
                           t.seq AS seq,
                           snippet(turns_fts, 0, ?, ?, '…', 24) AS hl
                    FROM turns_fts
                    JOIN turns t ON t.rowid = turns_fts.rowid
-                   WHERE turns_fts MATCH ?`;
-    if (opts.activeBranchOnly) {
-      turnSql += " AND t.is_on_active_branch = 1";
+                   WHERE turns_fts MATCH ?${branchClause}
+                   ORDER BY rank LIMIT 250`;
+
+    let rows: Array<{ rank: number; sessionId: string; seq: number; hl: string }>;
+    try {
+      rows = db.prepare(orSql).all(HIGHLIGHT_OPEN, HIGHLIGHT_CLOSE, query) as typeof rows;
+    } catch {
+      return { query, candidates: [] };
     }
-    turnSql += " ORDER BY rank LIMIT ?";
-    const turnStmt = db.prepare(turnSql);
+    if (rows.length === 0) {
+      return { query, candidates: [] };
+    }
 
     interface SessionAgg {
       sessionId: string;
-      turnBest: Map<number, { score: number; bestTermScore: number; snippet: string }>;
+      scores: number[];
+      matchedTurns: number;
       minSeq: number;
       maxSeq: number;
-      matchedTermSet: Set<string>;
+      bestSeq: number;
+      topSnippets: Array<{ seq: number; snippet: string }>;
+      matchedTerms: string[];
     }
 
     const bySession = new Map<string, SessionAgg>();
-    for (let i = 0; i < termsToCheck; i++) {
-      let termRows: Array<{ rank: number; sessionId: string; seq: number; hl: string }>;
-      try {
-        termRows = turnStmt.all(
-          HIGHLIGHT_OPEN,
-          HIGHLIGHT_CLOSE,
-          ftsTerms[i],
-          perTermLimit,
-        ) as typeof termRows;
-      } catch {
-        continue;
-      }
-      for (const r of termRows) {
+    const addRows = (
+      list: Array<{ rank: number; sessionId: string; seq: number; hl: string }>,
+    ): void => {
+      for (const r of list) {
         const posScore = Math.max(0, -Number(r.rank));
         let agg = bySession.get(r.sessionId);
         if (!agg) {
           agg = {
             sessionId: r.sessionId,
-            turnBest: new Map(),
+            scores: [],
+            matchedTurns: 0,
             minSeq: r.seq,
             maxSeq: r.seq,
-            matchedTermSet: new Set(),
+            bestSeq: r.seq,
+            topSnippets: [],
+            matchedTerms: [],
           };
           bySession.set(r.sessionId, agg);
         }
-        agg.matchedTermSet.add(terms[i]);
+        agg.scores.push(posScore);
+        agg.matchedTurns++;
         if (r.seq < agg.minSeq) agg.minSeq = r.seq;
         if (r.seq > agg.maxSeq) agg.maxSeq = r.seq;
-        const prev = agg.turnBest.get(r.seq);
-        if (!prev) {
-          agg.turnBest.set(r.seq, {
-            score: posScore,
-            bestTermScore: posScore,
-            snippet: makeSnippet(r.hl, 60, 120),
-          });
-        } else {
-          // Sum per-term BM25 contributions on the same turn (matching SQLite's
-          // additive OR bm25()), while keeping the snippet from the strongest term.
-          prev.score += posScore;
-          if (posScore > prev.bestTermScore) {
-            prev.bestTermScore = posScore;
-            prev.snippet = makeSnippet(r.hl, 60, 120);
-          }
+        if (agg.topSnippets.length < 2 && !agg.topSnippets.some((s) => s.seq === r.seq)) {
+          agg.topSnippets.push({ seq: r.seq, snippet: makeSnippet(r.hl, 60, 120) });
         }
       }
-    }
+    };
+    addRows(rows);
 
-    if (bySession.size === 0) {
-      return { query, candidates: [] };
-    }
-
-    // Complete exact per-term coverage across candidate sessions (handles cases
-    // where a session ranked in top-K for one term and outside top-K for another).
-    const sessionIds = [...bySession.keys()];
-    const placeholders = sessionIds.map(() => "?").join(",");
-    if (termsToCheck > 1) {
-      const covSql = opts.activeBranchOnly
-        ? `SELECT DISTINCT t.session_id AS sessionId
-           FROM turns_fts
-           JOIN turns t ON t.rowid = turns_fts.rowid
-           WHERE turns_fts MATCH ? AND t.is_on_active_branch = 1 AND t.session_id IN (${placeholders})`
-        : `SELECT DISTINCT t.session_id AS sessionId
-           FROM turns_fts
-           JOIN turns t ON t.rowid = turns_fts.rowid
-           WHERE turns_fts MATCH ? AND t.session_id IN (${placeholders})`;
-      const covStmt = db.prepare(covSql);
+    // Exact per-term coverage using SQLite's Porter FTS5 index (capped at 8 terms).
+    const termsToCheck = Math.min(ftsTerms.length, 8);
+    if (termsToCheck === 1) {
+      for (const agg of bySession.values()) {
+        agg.matchedTerms.push(terms[0]);
+      }
+    } else {
+      const termSql = `SELECT DISTINCT t.session_id AS sessionId
+                       FROM turns_fts
+                       JOIN turns t ON t.rowid = turns_fts.rowid
+                       WHERE turns_fts MATCH ?${branchClause}`;
+      const termStmt = db.prepare(termSql);
+      const termHitsBySession = new Map<string, string[]>();
       for (let i = 0; i < termsToCheck; i++) {
         try {
-          const hitSessions = covStmt.all(ftsTerms[i], ...sessionIds) as Array<{
-            sessionId: string;
-          }>;
+          const hitSessions = termStmt.all(ftsTerms[i]) as Array<{ sessionId: string }>;
           for (const hs of hitSessions) {
-            bySession.get(hs.sessionId)?.matchedTermSet.add(terms[i]);
+            let arr = termHitsBySession.get(hs.sessionId);
+            if (!arr) {
+              arr = [];
+              termHitsBySession.set(hs.sessionId, arr);
+            }
+            arr.push(terms[i]);
           }
         } catch {
           // Ignore individual malformed term
         }
       }
+
+      // Rescue multi-term sessions starved out of the initial LIMIT 250 by single-term spam.
+      const starvedIds = [...termHitsBySession.entries()]
+        .filter(([sid, matched]) => !bySession.has(sid) && matched.length >= 2)
+        .sort((a, b) => b[1].length - a[1].length)
+        .slice(0, 20)
+        .map(([sid]) => sid);
+
+      if (starvedIds.length > 0) {
+        const starvedPh = starvedIds.map(() => "?").join(",");
+        const rescueSql = `SELECT bm25(turns_fts) AS rank,
+                                  t.session_id AS sessionId,
+                                  t.seq AS seq,
+                                  snippet(turns_fts, 0, ?, ?, '…', 24) AS hl
+                           FROM turns_fts
+                           JOIN turns t ON t.rowid = turns_fts.rowid
+                           WHERE turns_fts MATCH ?${branchClause}
+                             AND t.session_id IN (${starvedPh})
+                           ORDER BY rank LIMIT 100`;
+        try {
+          const rescued = db
+            .prepare(rescueSql)
+            .all(HIGHLIGHT_OPEN, HIGHLIGHT_CLOSE, query, ...starvedIds) as typeof rows;
+          addRows(rescued);
+        } catch {
+          // Ignore rescue errors; primary candidates remain intact
+        }
+      }
+
+      for (const [sid, agg] of bySession.entries()) {
+        agg.matchedTerms = termHitsBySession.get(sid) ?? [];
+      }
     }
 
     // Hydrate session metadata for all matched sessions in one query.
+    const sessionIds = [...bySession.keys()];
+    const placeholders = sessionIds.map(() => "?").join(",");
     const metaRows = db
       .prepare(
         `SELECT id, name, cwd, project, started_at AS startedAt, updated_at AS updatedAt, turns
@@ -1538,22 +1561,16 @@ export class LogIndex {
 
     const candidates: SessionCandidate[] = [];
     for (const agg of bySession.values()) {
-      const rankedTurns = [...agg.turnBest.entries()].sort((a, b) => b[1].score - a[1].score);
-      const matchedTurns = rankedTurns.length;
+      agg.scores.sort((a, b) => b - a);
       const top3Weighted =
-        (rankedTurns[0]?.[1].score ?? 0) +
-        0.5 * (rankedTurns[1]?.[1].score ?? 0) +
-        0.25 * (rankedTurns[2]?.[1].score ?? 0);
-      // Preserve query term order in matchedTerms
-      const matchedTerms = terms.slice(0, termsToCheck).filter((t) => agg.matchedTermSet.has(t));
-      const coverageRatio = termsToCheck > 0 ? matchedTerms.length / termsToCheck : 1;
-      const densityBoost = 0.5 * Math.log2(1 + matchedTurns);
+        (agg.scores[0] ?? 0) + 0.5 * (agg.scores[1] ?? 0) + 0.25 * (agg.scores[2] ?? 0);
+      const coverageRatio = termsToCheck > 0 ? agg.matchedTerms.length / termsToCheck : 1;
+      const densityBoost = 0.5 * Math.log2(1 + agg.matchedTurns);
       const score = Number(((1 + 2 * coverageRatio) * top3Weighted + densityBoost).toFixed(3));
       const meta = metaById.get(agg.sessionId);
 
-      let matchSummary = rankedTurns
-        .slice(0, 2)
-        .map(([seq, info]) => `[seq ${seq}] ${info.snippet.replace(/\s+/g, " ").trim()}`)
+      let matchSummary = agg.topSnippets
+        .map((s) => `[seq ${s.seq}] ${s.snippet.replace(/\s+/g, " ").trim()}`)
         .join(" | ");
       if (matchSummary.length > 400) {
         matchSummary = `${sliceUtf16HeadSafe(matchSummary, 397)}…`;
@@ -1566,12 +1583,12 @@ export class LogIndex {
         project: meta?.project ?? null,
         startedAt: meta?.startedAt ?? null,
         updatedAt: meta?.updatedAt ?? null,
-        totalTurns: Number(meta?.turns ?? matchedTurns),
+        totalTurns: Number(meta?.turns ?? agg.matchedTurns),
         score,
-        matchedTurns,
-        matchedTerms,
+        matchedTurns: agg.matchedTurns,
+        matchedTerms: agg.matchedTerms,
         seqRange: [agg.minSeq, agg.maxSeq],
-        bestSeq: rankedTurns[0]?.[0] ?? agg.minSeq,
+        bestSeq: agg.bestSeq,
         matchSummary,
       });
     }

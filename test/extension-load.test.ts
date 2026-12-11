@@ -11,16 +11,40 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ALL_FIXTURES, buildSessionsRoot, mkTmpDir, rmrf } from "./helpers.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_DIR = path.resolve(__dirname, "..");
-const PI_CODING_AGENT_DIST =
-  "/Users/caleboller/.pi/agent/install/releases/1.9.0/node_modules/@earendil-works/pi-coding-agent/dist/index.js";
 
-test("Pi 1.9.0 discoverAndLoadExtensions loads hybrid extension, tools, annotations, guidelines, and /log-memory", async () => {
+function resolvePiCodingAgentDist(): string {
+  if (process.env.PI_CODING_AGENT_DIST) return process.env.PI_CODING_AGENT_DIST;
+  const installDir = path.join(os.homedir(), ".pi", "agent", "install");
+  const releasesDir = path.join(installDir, "releases");
+  const relDist = (ver: string) =>
+    path.join(releasesDir, ver, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
+
+  try {
+    const cur = fs.readFileSync(path.join(installDir, "current-version"), "utf8").trim();
+    if (cur && fs.existsSync(relDist(cur))) return relDist(cur);
+  } catch {
+    // fall through to scanning releases/
+  }
+
+  const versions = fs.readdirSync(releasesDir).sort().reverse();
+  for (const ver of versions) {
+    const candidate = relDist(ver);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error(`Could not locate @earendil-works/pi-coding-agent under ${releasesDir}`);
+}
+
+const PI_CODING_AGENT_DIST = resolvePiCodingAgentDist();
+
+test("Pi discoverAndLoadExtensions loads hybrid extension, tools, annotations, guidelines, and /log-memory", async () => {
   const tmp = mkTmpDir("plm-pi-load-");
   const sessionsDir = path.join(tmp, "sessions");
   const dbPath = path.join(tmp, "data", "index.sqlite");

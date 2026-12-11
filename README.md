@@ -22,7 +22,7 @@ Full methodology, the scaling curve, the design-decision log, and the honest lim
 
 ## Install
 
-Once published to npm:
+From npm:
 
 ```
 pi install npm:pi-log-memory
@@ -76,7 +76,7 @@ Stateless regex scrubbing has inherent blind spots, documented and *not* fixed b
 - **`node:sqlite` is experimental** in Node 22 (it works, FTS5 included, but it is labeled experimental upstream). Zero-dependency purity has a coupling cost.
 - **Coupled to pi's session format v3** (1.9.x). Legacy v1/v2 sessions are handled, but a future format change needs a code change here.
 - **Benchmark scale:** end-to-end cells are n=25 questions; two-question swings move percentages 8 points. The large findings (engineered-stack swing, curation ceiling) are far outside noise; close gaps are not. See the write-up's limitations section — read it twice before relying on any number.
-- The index is a **derived copy of your history**, stored with `0600` permissions next to the extension. Treat it with the same care as your session logs.
+- The index is a **derived copy of your history**, stored with `0600` permissions at `~/.pi-log-memory/index.sqlite` (overridable with `PI_LOG_MEMORY_DB`). Treat it with the same care as your session logs.
 
 ## Development
 

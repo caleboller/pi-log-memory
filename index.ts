@@ -12,26 +12,21 @@
 
 import * as path from "node:path";
 import * as os from "node:os";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { LogIndex } from "./src/indexer.ts";
 import { registerLogMemoryCommand, registerLogMemoryTools } from "./src/tools.ts";
 
 /**
- * Default DB location: next to this extension (data/pi-log-memory.sqlite),
- * overridable with PI_LOG_MEMORY_DB (or PI_LOG_MEMORY_DB_PATH). Deliberately
- * NOT inside the user's pi config, so loading the extension never mutates
- * ~/.pi settings.
+ * Default DB location: ~/.pi-log-memory/index.sqlite, overridable with
+ * PI_LOG_MEMORY_DB (or PI_LOG_MEMORY_DB_PATH). Deliberately outside
+ * node_modules (so npm upgrades don't wipe the index and read-only installs
+ * work) and outside ~/.pi/agent (so loading the extension never mutates pi
+ * config).
  */
 function defaultDbPath(): string {
   if (process.env.PI_LOG_MEMORY_DB) return process.env.PI_LOG_MEMORY_DB;
   if (process.env.PI_LOG_MEMORY_DB_PATH) return process.env.PI_LOG_MEMORY_DB_PATH;
-  try {
-    const dir = path.dirname(fileURLToPath(import.meta.url));
-    return path.join(dir, "data", "pi-log-memory.sqlite");
-  } catch {
-    return path.join(os.homedir(), ".pi-log-memory", "index.sqlite");
-  }
+  return path.join(os.homedir(), ".pi-log-memory", "index.sqlite");
 }
 
 function defaultSessionsDir(): string {

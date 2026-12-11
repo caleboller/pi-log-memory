@@ -220,15 +220,16 @@ export function parseLine(line: string, ctx?: ParseLineContext): ParsedLine {
           const toolName = asString(msg.toolName) ?? null;
           p.toolName = toolName;
           const body = flattenContent(msg.content);
-          p.content = toolName ? `[tool-result ${toolName}]\n${body}` : body;
-          p.searchable = p.content.length > 0;
+          p.content = body.length > 0 ? (toolName ? `[tool-result ${toolName}]\n${body}` : body) : "";
+          p.searchable = body.length > 0;
           break;
         }
         case "bashExecution": {
           const command = asString(msg.command) ?? "";
           const output = asString(msg.output) ?? "";
-          p.content = `[bash-exec] ${command}\n${output}`;
-          p.searchable = true;
+          const hasText = command.length > 0 || output.length > 0;
+          p.content = hasText ? `[bash-exec] ${command}\n${output}` : "";
+          p.searchable = hasText;
           break;
         }
         case "custom": {
@@ -284,12 +285,12 @@ export function parseLine(line: string, ctx?: ParseLineContext): ParsedLine {
       const provider = asString(entry.provider) ?? "?";
       const modelId = asString(entry.modelId) ?? "?";
       p.content = `[model-change] ${provider}/${modelId}`;
-      p.searchable = true;
+      p.searchable = false;
       break;
     }
     case "thinking_level_change": {
       p.content = `[thinking-level] ${asString(entry.thinkingLevel) ?? "?"}`;
-      p.searchable = true;
+      p.searchable = false;
       break;
     }
     case "usage": {
@@ -298,7 +299,7 @@ export function parseLine(line: string, ctx?: ParseLineContext): ParsedLine {
       p.content = `[usage ${kind}] input=${String(usage.input ?? 0)} output=${String(
         usage.output ?? 0,
       )} cacheRead=${String(usage.cacheRead ?? 0)}`;
-      p.searchable = true;
+      p.searchable = false;
       break;
     }
     case "context_edit": {
@@ -306,7 +307,7 @@ export function parseLine(line: string, ctx?: ParseLineContext): ParsedLine {
       p.content = `[context-edit] target ${target} ${
         entry.replacement === null || entry.replacement === undefined ? "omitted" : "replaced"
       }`;
-      p.searchable = true;
+      p.searchable = false;
       break;
     }
     case "custom": {

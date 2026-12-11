@@ -507,3 +507,67 @@ test("sessions_read: default window widened to 50 turns with optional from_seq/t
     rmrf(tmp);
   }
 });
+
+test("session fallback: per-term budget prevents 300-turn single-term spam from starving multi-term gold session", () => {
+  const tmp = mkTmpDir("plm-v2-starve-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+
+  // 300 short turns spamming "quartz" across a noisy session (> old global LIMIT 250)
+  writeSession(
+    sessionsDir,
+    "--spam--",
+    "2026-01-01T00-00-00_spam0001.jsonl",
+    { id: "spam0001-0000-4000-8000-000000000001", timestamp: "2026-01-01T00:00:00Z", cwd: "/spam" },
+    Array.from({ length: 300 }, (_, i) => ({
+      id: `sp${String(i + 1).padStart(6, "0")}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `quartz quartz quartz #${i + 1}`,
+      ts: `2026-01-01T00:00:${String(i % 60).padStart(2, "0")}Z`,
+    })),
+    "quartz spam session",
+  );
+
+  // Gold session spans "quartz", "chronometer", and "horology" across 3 turns
+  writeSession(
+    sessionsDir,
+    "--gold--",
+    "2026-01-02T00-00-00_gold0002.jsonl",
+    { id: "gold0002-0000-4000-8000-000000000002", timestamp: "2026-01-02T00:00:00Z", cwd: "/gold" },
+    [
+      {
+        id: "g0000001",
+        role: "user",
+        text: "We briefly compared quartz oscillators with mechanical movements in this long discussion of engineering tradeoffs.",
+        ts: "2026-01-02T00:01:00Z",
+      },
+      {
+        id: "g0000002",
+        role: "assistant",
+        text: "A marine chronometer requires temperature compensation.",
+        ts: "2026-01-02T00:02:00Z",
+      },
+      {
+        id: "g0000003",
+        role: "user",
+        text: "That is classic horology.",
+        ts: "2026-01-02T00:03:00Z",
+      },
+    ],
+    "horology gold session",
+  );
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    index.syncAll();
+    const res = index.searchDetailed({ query: "quartz chronometer horology" });
+    assert.equal(res.hits.length, 0);
+    assert.equal(res.fallback, "session-level");
+    assert.ok(res.sessionCandidates && res.sessionCandidates.length >= 2);
+    assert.equal(res.sessionCandidates[0].sessionId, "gold0002-0000-4000-8000-000000000002");
+    assert.deepEqual(res.sessionCandidates[0].matchedTerms, ["quartz", "chronometer", "horology"]);
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});

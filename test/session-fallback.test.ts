@@ -571,3 +571,76 @@ test("session fallback: per-term budget prevents 300-turn single-term spam from 
     rmrf(tmp);
   }
 });
+
+test("session fallback: additive per-turn BM25 ranks co-occurring multi-term turns above scattered single-term hits", () => {
+  const tmp = mkTmpDir("plm-v2-cooccur-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+
+  // Session A: "cobalt" and "turbine" co-occur in the same turn, "ceramic" in turn 2
+  writeSession(
+    sessionsDir,
+    "--cooccur--",
+    "2026-01-01T00-00-00_co0001.jsonl",
+    { id: "co0001-0000-4000-8000-000000000001", timestamp: "2026-01-01T00:00:00Z", cwd: "/co" },
+    [
+      {
+        id: "co000001",
+        role: "user",
+        text: "We tested the cobalt turbine blade alloy under load.",
+        ts: "2026-01-01T00:01:00Z",
+      },
+      {
+        id: "co000002",
+        role: "assistant",
+        text: "Adding a ceramic thermal coating improved endurance.",
+        ts: "2026-01-01T00:02:00Z",
+      },
+    ],
+    "co-occurring session",
+  );
+
+  // Session B: all 3 terms present, but scattered across 3 separate turns
+  writeSession(
+    sessionsDir,
+    "--scatter--",
+    "2026-01-02T00-00-00_sc0002.jsonl",
+    { id: "sc0002-0000-4000-8000-000000000002", timestamp: "2026-01-02T00:00:00Z", cwd: "/sc" },
+    [
+      {
+        id: "sc000001",
+        role: "user",
+        text: "We ordered cobalt paint for the studio wall.",
+        ts: "2026-01-02T00:01:00Z",
+      },
+      {
+        id: "sc000002",
+        role: "assistant",
+        text: "The wind turbine outside the office was spinning fast.",
+        ts: "2026-01-02T00:02:00Z",
+      },
+      {
+        id: "sc000003",
+        role: "user",
+        text: "I bought a ceramic coffee mug on the way home.",
+        ts: "2026-01-02T00:03:00Z",
+      },
+    ],
+    "scattered session",
+  );
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    index.syncAll();
+    const res = index.searchDetailed({ query: "cobalt turbine ceramic" });
+    assert.equal(res.hits.length, 0);
+    assert.equal(res.fallback, "session-level");
+    assert.equal(res.sessionCandidates?.length, 2);
+    // Co-occurring session must outrank scattered session under additive per-turn BM25
+    assert.equal(res.sessionCandidates![0].sessionId, "co0001-0000-4000-8000-000000000001");
+    assert.ok(res.sessionCandidates![0].score > res.sessionCandidates![1].score);
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});

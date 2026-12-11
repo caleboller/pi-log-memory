@@ -1754,7 +1754,7 @@ export class LogIndex {
 
     interface SessionAgg {
       sessionId: string;
-      turnBest: Map<number, { score: number; snippet: string }>;
+      turnBest: Map<number, { score: number; bestTermScore: number; snippet: string }>;
       minSeq: number;
       maxSeq: number;
       matchedTermSet: Set<string>;
@@ -1790,8 +1790,20 @@ export class LogIndex {
         if (r.seq < agg.minSeq) agg.minSeq = r.seq;
         if (r.seq > agg.maxSeq) agg.maxSeq = r.seq;
         const prev = agg.turnBest.get(r.seq);
-        if (!prev || posScore > prev.score) {
-          agg.turnBest.set(r.seq, { score: posScore, snippet: makeSnippet(r.hl, 60, 120) });
+        if (!prev) {
+          agg.turnBest.set(r.seq, {
+            score: posScore,
+            bestTermScore: posScore,
+            snippet: makeSnippet(r.hl, 60, 120),
+          });
+        } else {
+          // Sum per-term BM25 contributions on the same turn (matching SQLite's
+          // additive OR bm25()), while keeping the snippet from the strongest term.
+          prev.score += posScore;
+          if (posScore > prev.bestTermScore) {
+            prev.bestTermScore = posScore;
+            prev.snippet = makeSnippet(r.hl, 60, 120);
+          }
         }
       }
     }

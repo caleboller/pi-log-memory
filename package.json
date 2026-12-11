@@ -1,6 +1,6 @@
 {
   "name": "pi-log-memory",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "pi extension: give your coding agent memory by searching its own session logs — FTS5 full-text search and strictly read-only SQL over an immutable event log. Zero dependencies, local-only, independently security-audited.",
   "keywords": [
     "pi-package",

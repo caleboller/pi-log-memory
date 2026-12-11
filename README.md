@@ -52,7 +52,7 @@ Three tiers over an immutable log:
 
 - **L2 — the event log:** pi's own session JSONL files. Opened read-only, *never* written to. The source of truth.
 - **L1 — the index:** SQLite (built into Node) with an FTS5 virtual table over turns, session metadata, and summaries. Fully derived — delete it and everything rebuilds from the logs. Incremental byte-offset sync; only appended bytes are parsed.
-- **L0 — hot cache:** pinned standing instructions (planned; not in 0.2.0).
+- **L0 — hot cache:** pinned standing instructions (planned; not in 0.3.0).
 
 Indexed: user/assistant text, tool-call digests, tool results (capped), compaction and branch summaries, session names. Skipped: system prompt messages (boilerplate would poison BM25's IDF weights), opaque thinking signatures, base64 images (placeholder markers preserve search scent). All branches are indexed, with active-branch flags; abandoned branches are information, not noise.
 

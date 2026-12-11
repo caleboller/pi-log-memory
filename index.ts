@@ -7,7 +7,7 @@
  * closed-loop retrieval at query time.
  *
  * Privacy: everything local, zero network calls, no telemetry. Derived index
- * is secret-scrubbed; sessions_read remains verbatim. See PLAN.md & README.md.
+ * is secret-scrubbed; sessions_read remains verbatim. See README.md.
  */
 
 import * as path from "node:path";

@@ -15,9 +15,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LogIndex, openHardenedReadOnlyDb } from "../../hybrid/src/indexer.ts";
-import { validateReadonlySql, runReadonlyQuery } from "../../hybrid/src/query.ts";
-import { createToolHandlers } from "../../hybrid/src/tools.ts";
+import { LogIndex, openHardenedReadOnlyDb } from "../../../src/indexer.ts";
+import { validateReadonlySql, runReadonlyQuery } from "../../../src/query.ts";
+import { createToolHandlers } from "../../../src/tools.ts";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "audit-poc-b-"));
 const sessionsDir = path.join(tmpRoot, "sessions");

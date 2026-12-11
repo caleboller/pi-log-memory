@@ -408,8 +408,8 @@ export function registerLogMemoryTools(pi: ExtensionAPI, index: LogIndex): void 
       ),
       limit: Type.Optional(Type.Number({ description: "Max rows (default 50, max 500)." })),
     }),
-    async execute(_toolCallId, params) {
-      return handlers.sessions_list(params as never);
+    async execute(_toolCallId, params: Parameters<ToolHandlers["sessions_list"]>[0]) {
+      return handlers.sessions_list(params);
     },
   });
 
@@ -442,8 +442,8 @@ export function registerLogMemoryTools(pi: ExtensionAPI, index: LogIndex): void 
       ),
       limit: Type.Optional(Type.Number({ description: "Max hits (default 10, max 100)." })),
     }),
-    async execute(_toolCallId, params) {
-      return handlers.sessions_search(params as never);
+    async execute(_toolCallId, params: Parameters<ToolHandlers["sessions_search"]>[0]) {
+      return handlers.sessions_search(params);
     },
   });
 
@@ -482,8 +482,8 @@ export function registerLogMemoryTools(pi: ExtensionAPI, index: LogIndex): void 
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      return handlers.sessions_read(params as never);
+    async execute(_toolCallId, params: Parameters<ToolHandlers["sessions_read"]>[0]) {
+      return handlers.sessions_read(params);
     },
   });
 
@@ -508,8 +508,8 @@ export function registerLogMemoryTools(pi: ExtensionAPI, index: LogIndex): void 
         Type.Number({ description: `Row cap (default ${DEFAULT_MAX_ROWS}, hard max 500).` }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      return handlers.sessions_query(params as never);
+    async execute(_toolCallId, params: Parameters<ToolHandlers["sessions_query"]>[0]) {
+      return handlers.sessions_query(params);
     },
   });
 }
@@ -530,6 +530,10 @@ export function registerLogMemoryCommand(pi: ExtensionAPI, index: LogIndex): voi
       const outcome = await handleLogMemoryCommand(index, args);
       if (ctx?.hasUI) {
         ctx.ui.notify(outcome.message, outcome.level);
+      } else if (outcome.level === "error") {
+        console.error(outcome.message);
+      } else {
+        console.log(outcome.message);
       }
     },
   });

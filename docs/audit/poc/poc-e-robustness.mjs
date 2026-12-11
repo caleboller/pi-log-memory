@@ -10,9 +10,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { LogIndex } from "../../hybrid/src/indexer.ts";
-import { createToolHandlers, handleLogMemoryCommand } from "../../hybrid/src/tools.ts";
-import { MAX_CONTENT_CHARS, truncateContent } from "../../hybrid/src/parse.ts";
+import { LogIndex } from "../../../src/indexer.ts";
+import { createToolHandlers, handleLogMemoryCommand } from "../../../src/tools.ts";
+import { MAX_CONTENT_CHARS, truncateContent } from "../../../src/parse.ts";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "audit-poc-e-"));
 
@@ -280,11 +280,12 @@ try {
       );
     }
 
+    const indexerUrl = new URL("../../../src/indexer.ts", import.meta.url).href;
     const workerScript = path.join(tmpRoot, "worker.mjs");
     fs.writeFileSync(
       workerScript,
       `
-import { LogIndex } from "/Users/caleboller/work/bakeoff/hybrid/src/indexer.ts";
+import { LogIndex } from ${JSON.stringify(indexerUrl)};
 const [dbPath, sessionsDir] = process.argv.slice(2);
 const idx = new LogIndex({ dbPath, sessionsDir });
 try {

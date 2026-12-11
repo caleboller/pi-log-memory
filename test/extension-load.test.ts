@@ -20,7 +20,7 @@ import { ALL_FIXTURES, buildSessionsRoot, mkTmpDir, rmrf } from "./helpers.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_DIR = path.resolve(__dirname, "..");
 
-function resolvePiCodingAgentDist(): string {
+function resolvePiCodingAgentDist(): string | null {
   if (process.env.PI_CODING_AGENT_DIST) return process.env.PI_CODING_AGENT_DIST;
   const installDir = path.join(os.homedir(), ".pi", "agent", "install");
   const releasesDir = path.join(installDir, "releases");
@@ -34,17 +34,28 @@ function resolvePiCodingAgentDist(): string {
     // fall through to scanning releases/
   }
 
-  const versions = fs.readdirSync(releasesDir).sort().reverse();
-  for (const ver of versions) {
-    const candidate = relDist(ver);
-    if (fs.existsSync(candidate)) return candidate;
+  try {
+    const versions = fs.readdirSync(releasesDir).sort().reverse();
+    for (const ver of versions) {
+      const candidate = relDist(ver);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {
+    // Pi not installed or inaccessible (e.g. CI / sandbox)
   }
-  throw new Error(`Could not locate @earendil-works/pi-coding-agent under ${releasesDir}`);
+  return null;
 }
 
 const PI_CODING_AGENT_DIST = resolvePiCodingAgentDist();
 
-test("Pi discoverAndLoadExtensions loads hybrid extension, tools, annotations, guidelines, and /log-memory", async () => {
+test(
+  "Pi discoverAndLoadExtensions loads hybrid extension, tools, annotations, guidelines, and /log-memory",
+  {
+    skip: !PI_CODING_AGENT_DIST
+      ? "Skipping Pi loader integration test (set PI_CODING_AGENT_DIST or install pi locally)"
+      : false,
+  },
+  async () => {
   const tmp = mkTmpDir("plm-pi-load-");
   const sessionsDir = path.join(tmp, "sessions");
   const dbPath = path.join(tmp, "data", "index.sqlite");
@@ -56,7 +67,7 @@ test("Pi discoverAndLoadExtensions loads hybrid extension, tools, annotations, g
   process.env.PI_LOG_MEMORY_SESSIONS_DIR = sessionsDir;
 
   try {
-    const piMod = await import(PI_CODING_AGENT_DIST);
+    const piMod = await import(PI_CODING_AGENT_DIST!);
     const loaded = await piMod.discoverAndLoadExtensions(
       [EXTENSION_DIR],
       tmp,

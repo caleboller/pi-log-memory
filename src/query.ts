@@ -1,9 +1,9 @@
 /**
  * query.ts — technically-enforced read-only SQL for sessions_query.
  *
- * Five independent defense layers (see PLAN.md §2.3):
+ * Five independent defense layers (see docs/WRITE-UP.md §3, D6):
  *  1. Hardened read-only connection in LogIndex.readOnlyDb():
- *     { readOnly: true, timeout: 3000, allowExtension: false, defensive: true }
+ *     { readOnly: true, timeout: 5000, allowExtension: false, defensive: true }
  *     + PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;
  *     Blocks DML/DDL writes and load_extension() at the SQLite engine level.
  *  2. Lexer-based single-statement validator (validateReadonlySql):

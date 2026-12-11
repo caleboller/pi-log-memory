@@ -25,9 +25,48 @@ import {
   validateReadonlySql,
   runReadonlyQuery,
   DEFAULT_MAX_ROWS,
-  FORBIDDEN_FUNCTIONS,
   type QueryResult,
 } from "./query.ts";
+import {
+  O_NOFOLLOW,
+  sleepSyncMs,
+  isBusyError,
+  isCorruptDbError,
+  assertNotSymlink,
+  isSystemRootSymlink,
+  assertSafeDbPaths,
+  withImmediateTx,
+  openHardenedReadOnlyDb,
+} from "./db.ts";
+import {
+  HIGHLIGHT_OPEN,
+  HIGHLIGHT_CLOSE,
+  sliceUtf16HeadSafe,
+  makeSnippet,
+  escapeLikePattern,
+  clampFiniteInt,
+  buildFtsQuery,
+  buildFallbackFtsQuery,
+  extractRelaxedTerms,
+  buildSessionFallbackQuery,
+} from "./fts.ts";
+import {
+  trimIncompleteUtf8Tail,
+  splitLines,
+  readWholeFile,
+  deriveSessionIdFromFilename,
+  projectSlug,
+} from "./fs-utils.ts";
+
+export {
+  openHardenedReadOnlyDb,
+  buildFtsQuery,
+  buildFallbackFtsQuery,
+  extractRelaxedTerms,
+  buildSessionFallbackQuery,
+  deriveSessionIdFromFilename,
+  projectSlug,
+};
 
 export const DEFAULT_SESSION_FALLBACK_MIN_HITS = 3;
 export const DEFAULT_SESSION_FALLBACK_LIMIT = 5;
@@ -126,367 +165,6 @@ export interface IndexStats {
   ftsTurnCount: number;
   fileCount: number;
   dbSizeBytes: number;
-}
-
-const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(SLEEP_BUF, 0, 0, Math.max(1, ms));
-}
-
-function isBusyError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg);
-}
-
-function isCorruptDbError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /not a database|database disk image is malformed|file is encrypted|SQLITE_NOTADB|SQLITE_CORRUPT/i.test(
-    msg,
-  );
-}
-
-/** Throw if `targetPath` exists (even as a dangling symlink) and is a symbolic link. */
-function assertNotSymlink(targetPath: string, label = "path"): void {
-  try {
-    const st = fs.lstatSync(targetPath);
-    if (st.isSymbolicLink()) {
-      throw new Error(`refusing symbolic link for ${label}: ${targetPath}`);
-    }
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return;
-    throw e;
-  }
-}
-
-const SYSTEM_ROOT_SYMLINKS = new Set(["/tmp", "/var", "/etc"]);
-
-function isSystemRootSymlink(targetPath: string, st: fs.Stats): boolean {
-  return process.platform === "darwin" && st.uid === 0 && SYSTEM_ROOT_SYMLINKS.has(targetPath);
-}
-
-/**
- * Refuse symlinks on dbPath, its -wal/-shm sidecars, and its parent directory
- * (or nearest existing ancestor if the parent directory does not yet exist).
- * Allows macOS root-owned OS symlinks (/tmp, /var) without ever chmodding them.
- */
-function assertSafeDbPaths(dbPath: string): void {
-  const resolved = path.resolve(dbPath);
-  const dir = path.dirname(resolved);
-  let cur = dir;
-  while (true) {
-    try {
-      const st = fs.lstatSync(cur);
-      if (st.isSymbolicLink() && !isSystemRootSymlink(cur, st)) {
-        throw new Error(`refusing symbolic link for DB directory: ${cur}`);
-      }
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-  }
-  assertNotSymlink(resolved, "dbPath");
-  assertNotSymlink(`${resolved}-wal`, "dbPath-wal");
-  assertNotSymlink(`${resolved}-shm`, "dbPath-shm");
-}
-
-function withImmediateTx<T>(db: DatabaseSync, fn: () => T, maxAttempts = 20): T {
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      db.exec("BEGIN IMMEDIATE");
-    } catch (e) {
-      if (isBusyError(e) && attempt + 1 < maxAttempts) {
-        sleepSyncMs(15 + Math.floor(Math.random() * 35) + attempt * 10);
-        continue;
-      }
-      throw e;
-    }
-    try {
-      const result = fn();
-      db.exec("COMMIT");
-      return result;
-    } catch (e) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        /* ignore rollback error */
-      }
-      if (isBusyError(e) && attempt + 1 < maxAttempts) {
-        sleepSyncMs(15 + Math.floor(Math.random() * 35) + attempt * 10);
-        continue;
-      }
-      throw e;
-    }
-  }
-  throw new Error("database is locked after retries");
-}
-
-/** Trim any trailing incomplete multi-byte UTF-8 sequence from a truncated Buffer slice. */
-function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
-  if (buf.length === 0) return buf;
-  let i = buf.length - 1;
-  // Walk back over continuation bytes (10xxxxxx)
-  while (i >= 0 && (buf[i] & 0xc0) === 0x80) {
-    i--;
-  }
-  if (i < 0) return Buffer.alloc(0);
-  const lead = buf[i];
-  let expectedLen = 1;
-  if ((lead & 0x80) === 0x00) expectedLen = 1;
-  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
-  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
-  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
-  else return buf.subarray(0, i); // invalid lead byte
-  if (buf.length - i < expectedLen) {
-    return buf.subarray(0, i);
-  }
-  return buf;
-}
-
-/** Slice the prefix of a string without splitting a UTF-16 surrogate pair. */
-function sliceUtf16HeadSafe(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  let end = maxChars;
-  if (end > 0) {
-    const code = text.charCodeAt(end - 1);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      end -= 1;
-    }
-  }
-  return text.slice(0, end);
-}
-
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, "\\$&");
-}
-
-function clampFiniteInt(value: number | undefined, fallback: number, min: number, max: number): number {
-  const n = value !== undefined && Number.isFinite(value) ? Math.floor(value) : fallback;
-  return Math.min(Math.max(min, n), max);
-}
-
-const SQLITE_ALLOW = 0;
-const SQLITE_DENY = 1;
-const SQLITE_PRAGMA = 19;
-const SQLITE_READ = 20;
-const SQLITE_SELECT = 21;
-const SQLITE_FUNCTION = 31;
-
-/** Open a hardened read-only DatabaseSync connection (Layer 1 of SQL enforcement). */
-export function openHardenedReadOnlyDb(dbPath: string): DatabaseSync {
-  assertSafeDbPaths(dbPath);
-  const ro = new DatabaseSync(dbPath, {
-    readOnly: true,
-    timeout: 5000,
-    allowExtension: false,
-    defensive: true,
-  });
-  ro.exec("PRAGMA busy_timeout = 5000;");
-  ro.exec("PRAGMA query_only = ON;");
-  ro.exec("PRAGMA trusted_schema = OFF;");
-  ro.exec("PRAGMA temp_store = MEMORY;");
-
-  // Feature-detect SQLite authorizer (available on newer Node 22.x/24+ builds)
-  // for an additional engine-level allowlist beyond query_only & Layer 2/3.
-  const maybeAuthorizable = ro as DatabaseSync & {
-    setAuthorizer?: (
-      cb: (actionCode: number, arg1: string | null, arg2: string | null) => number,
-    ) => void;
-  };
-  if (typeof maybeAuthorizable.setAuthorizer === "function") {
-    maybeAuthorizable.setAuthorizer((actionCode, arg1, arg2) => {
-      if (actionCode === SQLITE_SELECT || actionCode === SQLITE_READ) {
-        return SQLITE_ALLOW;
-      }
-      if (actionCode === SQLITE_FUNCTION) {
-        const fn = (arg2 ?? "").toUpperCase();
-        return FORBIDDEN_FUNCTIONS.has(fn) ? SQLITE_DENY : SQLITE_ALLOW;
-      }
-      // Allow read-only inspection of hardening pragmas (no value argument)
-      if (actionCode === SQLITE_PRAGMA && arg2 === null) {
-        const p = (arg1 ?? "").toLowerCase();
-        if (p === "query_only" || p === "trusted_schema") return SQLITE_ALLOW;
-      }
-      return SQLITE_DENY;
-    });
-  }
-
-  return ro;
-}
-
-/** Split a buffer into complete lines (ending in \n). */
-function splitLines(buf: Buffer): { start: number; end: number }[] {
-  const lines: { start: number; end: number }[] = [];
-  let start = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] === 0x0a) {
-      lines.push({ start, end: i + 1 });
-      start = i + 1;
-    }
-  }
-  return lines;
-}
-
-/**
- * Build a neutralized FTS5 MATCH expression where every token becomes a
- * double-quoted literal phrase (implicit AND). Exported for explicit callers
- * and backwards compatibility.
- */
-export function buildFtsQuery(input: string): string {
-  const tokens: string[] = [];
-  const re = /"([^"]*)"|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(input)) !== null) {
-    if (m[1] !== undefined) {
-      if (m[1].length > 0) tokens.push(`"${m[1].replace(/"/g, '""')}"`);
-    } else if (m[2] !== undefined) {
-      tokens.push(`"${m[2].replace(/"/g, '""')}"`);
-    }
-  }
-  return tokens.join(" ");
-}
-
-/**
- * Fallback FTS5 query builder when a raw agent query contains punctuation or
- * syntax that SQLite FTS5 rejects (e.g. `test/auth_spec.rb`, `src/index.ts:42`,
- * `route-based`, unbalanced quotes, or bare operators). Strips FTS-special
- * syntax punctuation and double-quotes each remaining literal token.
- */
-export function buildFallbackFtsQuery(raw: string): string | null {
-  const tokens = raw
-    .replace(/\u0000/g, " ")
-    .replace(/["'()*:^~]/g, " ")
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && !/^(?:AND|OR|NOT|NEAR)$/i.test(t));
-  if (tokens.length === 0) return null;
-  return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
-}
-
-const FALLBACK_STOP_WORDS = new Set([
-  "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from",
-  "is", "are", "was", "were", "be", "been", "being", "do", "does", "did", "done",
-  "have", "has", "had", "this", "that", "these", "those", "it", "its", "as",
-  "if", "but", "so", "than", "too", "very", "just", "about", "into", "through",
-  "during", "before", "after", "when", "where", "why", "how", "what", "which",
-  "who", "whom", "whose", "i", "me", "my", "we", "our", "you", "your", "he",
-  "him", "his", "she", "her", "hers", "they", "them", "their", "can", "could",
-  "will", "would", "shall", "should", "may", "might", "must", "any", "all",
-  "some", "no", "nor", "only", "own", "same", "then", "there", "here",
-]);
-
-/**
- * Extract deduplicated content tokens from a raw query for relaxed session-level
- * OR matching. Filters FTS boolean operators and English stopwords (falling back
- * to unfiltered tokens if all tokens were stopwords).
- */
-export function extractRelaxedTerms(raw: string): string[] {
-  const cleaned = raw
-    .replace(/['’]s\b/gi, "")
-    .replace(/["'’():^~,?!;]/g, " ");
-
-  const allTokens: string[] = [];
-  const seenAll = new Set<string>();
-  for (const part of cleaned.split(/\s+/)) {
-    // Strip leading stars (prevents FTS5 "unknown special query") and outer hyphens
-    let tok = part.replace(/^\*+/, "").replace(/^-+|-+$/g, "").trim();
-    if (!tok) continue;
-    // Allow trailing '*' only on valid prefix tokens (>= 2 stem chars)
-    if (tok.includes("*")) {
-      const prefixMatch = /^([A-Za-z0-9_-]{2,})\*+$/.exec(tok);
-      if (prefixMatch) {
-        tok = `${prefixMatch[1]}*`;
-      } else {
-        tok = tok.replace(/\*+/g, "").trim();
-        if (!tok) continue;
-      }
-    }
-    if (/^(?:AND|OR|NOT|NEAR)$/i.test(tok)) continue;
-    const key = tok.toLowerCase();
-    if (seenAll.has(key)) continue;
-    seenAll.add(key);
-    allTokens.push(tok);
-  }
-
-  if (allTokens.length === 0) return [];
-  const filtered = allTokens.filter((t) => {
-    const bare = t.endsWith("*") ? t.slice(0, -1).toLowerCase() : t.toLowerCase();
-    return bare.length >= 2 && !FALLBACK_STOP_WORDS.has(bare);
-  });
-  const chosen = filtered.length > 0 ? filtered : allTokens;
-  return chosen.slice(0, 12);
-}
-
-function formatFtsTerm(term: string): string {
-  if (/^[A-Za-z0-9_]{2,}\*$/.test(term)) return term;
-  return `"${term.replace(/"/g, '""')}"`;
-}
-
-/**
- * Build a relaxed OR FTS5 query for session-level rollup from a raw agent query.
- */
-export function buildSessionFallbackQuery(
-  raw: string,
-): { query: string; terms: string[]; ftsTerms: string[] } | null {
-  const terms = extractRelaxedTerms(raw);
-  if (terms.length === 0) return null;
-  const ftsTerms = terms.map(formatFtsTerm);
-  return { query: ftsTerms.join(" OR "), terms, ftsTerms };
-}
-
-/** Derive a stable fallback session ID from `<timestamp>_<id>.jsonl`. */
-export function deriveSessionIdFromFilename(filePath: string): string {
-  const name = path.basename(filePath, ".jsonl");
-  const idx = name.indexOf("_");
-  if (idx >= 0 && idx + 1 < name.length) {
-    return name.slice(idx + 1);
-  }
-  return `file:${path.basename(filePath)}`;
-}
-
-const HIGHLIGHT_OPEN = "\uE000";
-const HIGHLIGHT_CLOSE = "\uE001";
-
-/** Slice a string range without splitting a UTF-16 surrogate pair at either boundary. */
-function sliceUtf16RangeSafe(text: string, from: number, to: number): string {
-  let start = Math.max(0, from);
-  let end = Math.min(text.length, to);
-  if (start > 0 && start < text.length) {
-    const code = text.charCodeAt(start);
-    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
-  }
-  if (end > start && end < text.length) {
-    const code = text.charCodeAt(end - 1);
-    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-  }
-  return text.slice(start, end);
-}
-
-/**
- * Compute a ~context window around the first unambiguous highlight sentinel,
- * then render sentinels as `[` / `]`. Immune to literal `[` prefixes such as
- * `[tool-result ...]`, `[thinking]`, `[compaction-summary]`, and code arrays.
- */
-function makeSnippet(highlighted: string, radiusBefore = 130, radiusAfter = 220): string {
-  const idx = highlighted.indexOf(HIGHLIGHT_OPEN);
-  let windowText: string;
-  if (idx === -1) {
-    const maxLen = radiusBefore + radiusAfter;
-    windowText =
-      highlighted.length > maxLen
-        ? `${sliceUtf16HeadSafe(highlighted, maxLen)}…`
-        : highlighted;
-  } else {
-    const from = Math.max(0, idx - radiusBefore);
-    const to = Math.min(highlighted.length, idx + radiusAfter);
-    const body = sliceUtf16RangeSafe(highlighted, from, to);
-    windowText = `${from > 0 ? "…" : ""}${body}${to < highlighted.length ? "…" : ""}`;
-  }
-  return windowText.replaceAll(HIGHLIGHT_OPEN, "[").replaceAll(HIGHLIGHT_CLOSE, "]");
 }
 
 interface SyncFileDetail {
@@ -2232,26 +1910,4 @@ export class LogIndex {
     const db = this.readOnlyDb();
     return runReadonlyQuery(db, sql, maxRows, params);
   }
-}
-
-function readWholeFile(filePath: string, size: number): Buffer {
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
-  try {
-    const buf = Buffer.allocUnsafe(size);
-    let read = 0;
-    while (read < size) {
-      const n = fs.readSync(fd, buf, read, size - read, read);
-      if (n <= 0) break;
-      read += n;
-    }
-    return buf.subarray(0, read);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/** "--Users-x-work--" style slug from the sessions-dir parent name. */
-export function projectSlug(filePath: string): string | null {
-  const parent = path.basename(path.dirname(filePath));
-  return parent && parent !== "." ? parent : null;
 }

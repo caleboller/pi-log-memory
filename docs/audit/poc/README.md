@@ -1,10 +1,10 @@
 # Security Audit PoC Suite — `pi-log-memory` (hybrid v2)
 
-Runnable empirical verification scripts targeting `/Users/caleboller/work/bakeoff/hybrid/`.
+Runnable empirical verification scripts targeting this repository (`../../../src/`).
 
 ## Safety Guarantees
 
-- **Read-only against target:** No script modifies `/Users/caleboller/work/bakeoff/hybrid/` or `/Users/caleboller/work/bakeoff/adapter/DATA/sessions/`.
+- **Read-only against target:** No script modifies the repository or any external fixture directory.
 - **Zero touch on user data:** No script reads or writes `~/.pi/agent/`.
 - **Self-cleaning:** Every script creates an isolated temp directory under `os.tmpdir()` and deletes it in a `finally` block.
 - **Synthetic secrets only:** All keys/tokens in `poc-a-scrub.mjs` are clearly fake dummy strings matching real formats.
@@ -12,12 +12,12 @@ Runnable empirical verification scripts targeting `/Users/caleboller/work/bakeof
 ## Prerequisites
 
 - Node.js v22.19.0+ (native TypeScript type stripping + built-in `node:sqlite` with FTS5).
-- Target repo at `/Users/caleboller/work/bakeoff/hybrid/` (with its existing `node_modules/typebox` symlink for `src/tools.ts`).
+- `npm ci` (installs `typebox` devDependency used by `src/tools.ts`).
 
 ## Running All PoCs
 
 ```bash
-cd /Users/caleboller/work/bakeoff/audit/poc
+cd docs/audit/poc
 node poc-a-scrub.mjs
 node poc-b-sql-readonly.mjs
 node poc-c-fs-process.mjs
@@ -29,7 +29,7 @@ node poc-f-supply-chain.mjs
 Or run the entire suite in one command:
 
 ```bash
-for s in /Users/caleboller/work/bakeoff/audit/poc/poc-*.mjs; do
+for s in docs/audit/poc/poc-*.mjs; do
   echo "==================== $(basename "$s") ===================="
   node "$s"
 done

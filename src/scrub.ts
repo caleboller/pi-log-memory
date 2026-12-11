@@ -146,16 +146,19 @@ const rules: Rule[] = [
     replace: (_m, prefix) => `${String(prefix)}[redacted:mnemonic]`,
   },
   // Assignment-style secrets: supports env-var prefixes (OPENAI_API_KEY=, DB_PASSWORD=,
-  // AWS_SECRET_ACCESS_KEY=), JSON-keyed secrets ({"password": "..."}, toolCall args),
-  // quoted values, and unquoted passwords with punctuation while skipping placeholders.
+  // AWS_SECRET_ACCESS_KEY=, CLOUDFLARE_API_TOKEN=), JSON-keyed secrets ({"password": "..."}),
+  // JSON-escaped secrets inside serialized toolCall args (OPENAI_API_KEY=\"...\",
+  // {\"password\":\"...\"}), quoted values, and unquoted passwords with punctuation
+  // while skipping placeholders.
   {
     kind: "secret-assignment",
-    re: /(^|[^A-Za-z0-9_])(["']?)([A-Za-z0-9_-]*(?:api[_-]?key|apikey|password|passwd|pwd|secret[_-]?access[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|credential|secret)s?)(["']?)(\s*[:=]\s*)(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`,;{}[\]]{8,}))/gi,
-    replace: (match, lead, openQ, rawKey, closeQ, sep, dqVal, sqVal, unqVal) => {
+    re: /(^|[^A-Za-z0-9_])((?:\\?["'])?)([A-Za-z0-9_-]*(?:api[_-]?key|apikey|api[_-]?token|bot[_-]?token|session[_-]?token|bearer[_-]?token|oauth[_-]?token|private[_-]?key|password|passwd|pwd|secret[_-]?access[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|credential|secret)s?)((?:\\?["'])?)(\s*[:=]\s*)(?:\\"([^"\\\n]{8,})\\"|"(?!\[redacted:)([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`,;{}[\]\\]{8,}))/gi,
+    replace: (match, lead, openQ, rawKey, closeQ, sep, escDqVal, dqVal, sqVal, unqVal) => {
       const key = String(rawKey);
-      const isQuoted = dqVal !== undefined || sqVal !== undefined;
-      const valQuote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
-      const innerVal = String(dqVal ?? sqVal ?? unqVal ?? "");
+      const isEscDq = escDqVal !== undefined;
+      const isQuoted = isEscDq || dqVal !== undefined || sqVal !== undefined;
+      const valQuote = isEscDq ? '\\"' : dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
+      const innerVal = String(escDqVal ?? dqVal ?? sqVal ?? unqVal ?? "");
 
       if (isPlaceholderOrProse(innerVal, isQuoted)) {
         return match;
@@ -186,10 +189,9 @@ export function scrubSecrets(text: string): ScrubResult {
   const redactions: string[] = [];
   for (const rule of rules) {
     if (rule.precheck && !out.includes(rule.precheck)) continue;
-    // fresh regex per call (stateful `g` flags)
-    const re = new RegExp(rule.re.source, rule.re.flags);
+    rule.re.lastIndex = 0;
     let changed = false;
-    const next = out.replace(re, (...args) => {
+    const next = out.replace(rule.re, (...args) => {
       const fullMatch = String(args[0]);
       const replaced = rule.replace(fullMatch, ...args.slice(1));
       if (replaced !== fullMatch) changed = true;

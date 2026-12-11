@@ -25,6 +25,7 @@ import {
   validateReadonlySql,
   runReadonlyQuery,
   DEFAULT_MAX_ROWS,
+  FORBIDDEN_FUNCTIONS,
   type QueryResult,
 } from "./query.ts";
 
@@ -268,6 +269,13 @@ function clampFiniteInt(value: number | undefined, fallback: number, min: number
   return Math.min(Math.max(min, n), max);
 }
 
+const SQLITE_ALLOW = 0;
+const SQLITE_DENY = 1;
+const SQLITE_PRAGMA = 19;
+const SQLITE_READ = 20;
+const SQLITE_SELECT = 21;
+const SQLITE_FUNCTION = 31;
+
 /** Open a hardened read-only DatabaseSync connection (Layer 1 of SQL enforcement). */
 export function openHardenedReadOnlyDb(dbPath: string): DatabaseSync {
   assertSafeDbPaths(dbPath);
@@ -281,6 +289,32 @@ export function openHardenedReadOnlyDb(dbPath: string): DatabaseSync {
   ro.exec("PRAGMA query_only = ON;");
   ro.exec("PRAGMA trusted_schema = OFF;");
   ro.exec("PRAGMA temp_store = MEMORY;");
+
+  // Feature-detect SQLite authorizer (available on newer Node 22.x/24+ builds)
+  // for an additional engine-level allowlist beyond query_only & Layer 2/3.
+  const maybeAuthorizable = ro as DatabaseSync & {
+    setAuthorizer?: (
+      cb: (actionCode: number, arg1: string | null, arg2: string | null) => number,
+    ) => void;
+  };
+  if (typeof maybeAuthorizable.setAuthorizer === "function") {
+    maybeAuthorizable.setAuthorizer((actionCode, arg1, arg2) => {
+      if (actionCode === SQLITE_SELECT || actionCode === SQLITE_READ) {
+        return SQLITE_ALLOW;
+      }
+      if (actionCode === SQLITE_FUNCTION) {
+        const fn = (arg2 ?? "").toUpperCase();
+        return FORBIDDEN_FUNCTIONS.has(fn) ? SQLITE_DENY : SQLITE_ALLOW;
+      }
+      // Allow read-only inspection of hardening pragmas (no value argument)
+      if (actionCode === SQLITE_PRAGMA && arg2 === null) {
+        const p = (arg1 ?? "").toLowerCase();
+        if (p === "query_only" || p === "trusted_schema") return SQLITE_ALLOW;
+      }
+      return SQLITE_DENY;
+    });
+  }
+
   return ro;
 }
 

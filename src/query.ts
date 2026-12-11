@@ -52,7 +52,13 @@ const FORBIDDEN_KEYWORDS = new Set([
   "RECURSIVE",
 ]);
 
-const FORBIDDEN_FUNCTIONS = new Set(["LOAD_EXTENSION", "ZEROBLOB", "RANDOMBLOB"]);
+export const FORBIDDEN_FUNCTIONS = new Set([
+  "LOAD_EXTENSION",
+  "ZEROBLOB",
+  "RANDOMBLOB",
+  "PRINTF",
+  "FORMAT",
+]);
 
 interface Token {
   kind: "word" | "quoted_ident" | "semicolon" | "lparen" | "other";

@@ -328,3 +328,127 @@ test("buildFtsQuery neutralizes FTS syntax", () => {
 test("projectSlug derives the sessions-dir slug", () => {
   assert.equal(projectSlug("/x/--Users-y--/file.jsonl"), "--Users-y--");
 });
+
+test("FTS5 external-content deletion with multiple unindexed system rows keeps FTS integrity and accurate ftsTurnCount", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const tmp = mkTmpDir("plm-fts-del-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const proj = path.join(sessionsDir, "--sys--");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+  fs.mkdirSync(proj, { recursive: true });
+
+  const f1 = path.join(proj, "2026-01-01T00-00-00_sys1.jsonl");
+  const f2 = path.join(proj, "2026-01-01T00-01-00_sys2.jsonl");
+  const writeSess = (file: string, id: string, needle: string) => {
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" }),
+      JSON.stringify({ type: "message", id: `${id}-s1`, parentId: null, timestamp: "2026-01-01T00:00:01Z", message: { role: "system", content: "sys prompt 1" } }),
+      JSON.stringify({ type: "message", id: `${id}-s2`, parentId: `${id}-s1`, timestamp: "2026-01-01T00:00:02Z", message: { role: "system", content: "sys prompt 2" } }),
+      JSON.stringify({ type: "message", id: `${id}-u1`, parentId: `${id}-s2`, timestamp: "2026-01-01T00:00:03Z", message: { role: "user", content: `needle ${needle}` } }),
+    ];
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+  };
+
+  writeSess(f1, "sys-1", "alpha_original_longer");
+  writeSess(f2, "sys-2", "beta_stays");
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    index.syncAll();
+    const before = index.getStats();
+    assert.equal(before.turnCount, 6);
+    assert.equal(before.ftsTurnCount, 2, "ftsTurnCount must count only FTS-indexed turns");
+
+    // Truncate/rewrite f1 shorter (hits resetFileStateInTx -> deleteSessionRowsInTx)
+    writeSess(f1, "sys-1", "alpha_short");
+    const rewriteSum = index.syncAll();
+    assert.equal(rewriteSum.errors.length, 0);
+    assert.equal(index.search({ query: "alpha_original_longer" }).length, 0);
+    assert.equal(index.search({ query: "alpha_short" }).length, 1);
+
+    // Delete f1 completely (previously threw SQLITE_CORRUPT_VTAB)
+    fs.rmSync(f1);
+    const delSum = index.syncAll();
+    assert.equal(delSum.errors.length, 0);
+    assert.equal(delSum.removed.length, 1);
+    assert.equal(index.getStats().turnCount, 3);
+    assert.equal(index.getStats().ftsTurnCount, 1);
+    assert.equal(index.search({ query: "alpha_short" }).length, 0);
+    assert.equal(index.search({ query: "beta_stays" }).length, 1);
+
+    // Verify SQLite FTS5 internal integrity check passes
+    const checkDb = new DatabaseSync(dbPath);
+    try {
+      checkDb.exec("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')");
+    } finally {
+      checkDb.close();
+    }
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});
+
+test("makeSnippet centers on the matched term even when turn starts with [tool-result] or [thinking]", () => {
+  const tmp = mkTmpDir("plm-snip-");
+  const sessionsDir = path.join(tmp, "sessions");
+  const proj = path.join(sessionsDir, "--snip--");
+  const dbPath = path.join(tmp, "data", "index.sqlite");
+  fs.mkdirSync(proj, { recursive: true });
+
+  const filler = "padding token alpha beta gamma ".repeat(150); // ~4,650 chars
+  const file = path.join(proj, "2026-01-01T00-00-00_snip1.jsonl");
+  const lines = [
+    JSON.stringify({ type: "session", version: 3, id: "snip-1", timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" }),
+    JSON.stringify({
+      type: "message",
+      id: "m1",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:01Z",
+      message: {
+        role: "toolResult",
+        toolName: "bash",
+        content: [{ type: "text", text: `${filler}found deep_buried_needle_xyz in output ${"😀".repeat(20)}` }],
+      },
+    }),
+  ];
+  fs.writeFileSync(file, lines.join("\n") + "\n");
+
+  const index = new LogIndex({ dbPath, sessionsDir });
+  try {
+    index.syncAll();
+    const hits = index.search({ query: "deep_buried_needle_xyz" });
+    assert.equal(hits.length, 1);
+    assert.match(hits[0].snippet, /\[deep_buried_needle_xyz\]/);
+    // Must not start with [tool-result bash] (offset 0)
+    assert.doesNotMatch(hits[0].snippet, /^\[tool-result bash\]/);
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});
+
+test("healthy rebuild resets tables in place without unlinking the DB inode", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { index, dbPath, tmp } = setup();
+  try {
+    index.syncAll();
+    const inoBefore = fs.statSync(dbPath).ino;
+    // Open a concurrent read-only handle simulating another Pi process
+    const otherReader = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const summary = index.rebuild();
+      assert.equal(summary.errors.length, 0);
+      assert.equal(summary.rebuilt.length, 3);
+      assert.equal(fs.statSync(dbPath).ino, inoBefore, "healthy rebuild must preserve DB inode");
+      // Concurrent reader still sees fresh data on the same DB file
+      const row = otherReader.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
+      assert.equal(Number(row.n), 3);
+    } finally {
+      otherReader.close();
+    }
+  } finally {
+    index.close();
+    rmrf(tmp);
+  }
+});

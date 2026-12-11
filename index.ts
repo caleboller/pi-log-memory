@@ -60,6 +60,7 @@ export default function (pi: ExtensionAPI) {
   let initialScanRunning = false;
 
   pi.on("session_start", () => {
+    index.reopen();
     if (initialScanRunning) return;
     initialScanRunning = true;
     // Background initial scan: yields to the event loop between files so a
@@ -75,7 +76,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", () => {
     index.close();
-    index.reopen();
   });
 
   registerLogMemoryTools(pi, index);

@@ -138,6 +138,27 @@ test("sessions_query tool runs SQL and rejects writes", async () => {
   assert.match(bad.content[0].text, /only SELECT/);
 });
 
+test("session_shutdown keeps index closed until a subsequent session_start", async () => {
+  const pi = makeMockPi();
+  factory(pi as never);
+  const start = pi.handlers.get("session_start")!;
+  const shutdown = pi.handlers.get("session_shutdown")!;
+
+  await start({ reason: "startup" });
+  await shutdown({ reason: "quit" });
+
+  // While shut down, tool calls report the index is closed rather than reopening silently.
+  const closedRes = await pi.tools.get("sessions_list")!.execute("t1", { limit: 10 });
+  assert.equal(closedRes.isError, true);
+  assert.match(closedRes.content[0].text, /LogIndex is closed/);
+
+  // A subsequent session_start reopens cleanly.
+  await start({ reason: "reload" });
+  const reopenedRes = await pi.tools.get("sessions_list")!.execute("t2", { limit: 10 });
+  assert.equal(Boolean(reopenedRes.isError), false);
+  assert.equal(parseJson(reopenedRes).count, 3);
+});
+
 test.after(() => {
   rmrf(tmp);
 });

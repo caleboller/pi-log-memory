@@ -412,17 +412,45 @@ export function deriveSessionIdFromFilename(filePath: string): string {
   return `file:${path.basename(filePath)}`;
 }
 
-/** Compute a ~context window around the first highlight marker. */
-function makeSnippet(highlighted: string, radiusBefore = 130, radiusAfter = 220): string {
-  const idx = highlighted.indexOf("[");
-  if (idx === -1) {
-    return highlighted.length > radiusBefore + radiusAfter
-      ? `${highlighted.slice(0, radiusBefore + radiusAfter)}…`
-      : highlighted;
+const HIGHLIGHT_OPEN = "\uE000";
+const HIGHLIGHT_CLOSE = "\uE001";
+
+/** Slice a string range without splitting a UTF-16 surrogate pair at either boundary. */
+function sliceUtf16RangeSafe(text: string, from: number, to: number): string {
+  let start = Math.max(0, from);
+  let end = Math.min(text.length, to);
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
   }
-  const from = Math.max(0, idx - radiusBefore);
-  const to = Math.min(highlighted.length, idx + radiusAfter);
-  return `${from > 0 ? "…" : ""}${highlighted.slice(from, to)}${to < highlighted.length ? "…" : ""}`;
+  if (end > start && end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(start, end);
+}
+
+/**
+ * Compute a ~context window around the first unambiguous highlight sentinel,
+ * then render sentinels as `[` / `]`. Immune to literal `[` prefixes such as
+ * `[tool-result ...]`, `[thinking]`, `[compaction-summary]`, and code arrays.
+ */
+function makeSnippet(highlighted: string, radiusBefore = 130, radiusAfter = 220): string {
+  const idx = highlighted.indexOf(HIGHLIGHT_OPEN);
+  let windowText: string;
+  if (idx === -1) {
+    const maxLen = radiusBefore + radiusAfter;
+    windowText =
+      highlighted.length > maxLen
+        ? `${sliceUtf16HeadSafe(highlighted, maxLen)}…`
+        : highlighted;
+  } else {
+    const from = Math.max(0, idx - radiusBefore);
+    const to = Math.min(highlighted.length, idx + radiusAfter);
+    const body = sliceUtf16RangeSafe(highlighted, from, to);
+    windowText = `${from > 0 ? "…" : ""}${body}${to < highlighted.length ? "…" : ""}`;
+  }
+  return windowText.replaceAll(HIGHLIGHT_OPEN, "[").replaceAll(HIGHLIGHT_CLOSE, "]");
 }
 
 interface SyncFileDetail {
@@ -689,13 +717,38 @@ export class LogIndex {
 
   /**
    * Drop and recreate the derived SQLite index from scratch, then re-sync all
-   * discovered session files. Never touches the source JSONL logs. Works even
-   * if the existing DB file is corrupt or unreadable.
+   * discovered session files. Never touches the source JSONL logs. Uses an
+   * in-place transactional reset on healthy DBs so concurrent readers/writers
+   * never lose their WAL/SHM files, falling back to unlink+recreate only when
+   * the existing DB file is corrupt or unreadable.
    */
   rebuild(): SyncSummary {
     if (this.closed) throw new Error("LogIndex is closed");
-    this.unlinkDbFiles();
-    this.open();
+    try {
+      const db = this.open(false);
+      try {
+        this.roDb?.close();
+      } catch {
+        /* ignore */
+      }
+      this.roDb = null;
+      withImmediateTx(db, () => {
+        resetSchema(db);
+        db.exec(SCHEMA_SQL);
+        db.prepare("INSERT INTO index_meta (key, value) VALUES ('schema_version', ?)").run(
+          SCHEMA_VERSION,
+        );
+        populateSchemaInfo(db);
+      });
+      this.hardenFilePermissions();
+    } catch (e) {
+      if (isCorruptDbError(e)) {
+        this.unlinkDbFiles();
+        this.open(false);
+      } else {
+        throw e;
+      }
+    }
     return this.syncAll();
   }
 
@@ -703,8 +756,10 @@ export class LogIndex {
     const db = this.ensureOpen();
     const sRow = db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
     const tRow = db.prepare("SELECT COUNT(*) AS n FROM turns").get() as { n: number };
+    // turns_fts is an external-content FTS5 table; turns_fts_docsize tracks the
+    // exact set of rows actually indexed in FTS (excluding unsearchable rows).
     const ftsRow = db
-      .prepare("SELECT COUNT(*) AS n FROM turns_fts")
+      .prepare("SELECT COUNT(*) AS n FROM turns_fts_docsize")
       .get() as { n: number };
     const fRow = db.prepare("SELECT COUNT(*) AS n FROM files").get() as { n: number };
     let dbSizeBytes = 0;
@@ -806,8 +861,12 @@ export class LogIndex {
       .map((r) => (r as { path: string }).path);
     for (const p of known) {
       if (!foundSet.has(p)) {
-        this.removeSessionForFile(p);
-        summary.removed.push(p);
+        try {
+          this.removeSessionForFile(p);
+          summary.removed.push(p);
+        } catch (e) {
+          summary.errors.push({ file: p, error: (e as Error).message });
+        }
       }
     }
 
@@ -851,8 +910,12 @@ export class LogIndex {
       .map((r) => (r as { path: string }).path);
     for (const p of known) {
       if (!foundSet.has(p)) {
-        this.removeSessionForFile(p);
-        summary.removed.push(p);
+        try {
+          this.removeSessionForFile(p);
+          summary.removed.push(p);
+        } catch (e) {
+          summary.errors.push({ file: p, error: (e as Error).message });
+        }
       }
     }
     for (const file of found) {
@@ -982,8 +1045,15 @@ export class LogIndex {
     const db = this.db!;
     if (sessionIds.length === 0) return;
     const placeholders = sessionIds.map(() => "?").join(",");
+    // Canonical FTS5 external-content deletion: only delete rowids that were
+    // actually inserted into turns_fts (tracked by turns_fts_docsize), so
+    // unsearchable rows (e.g. system messages) never corrupt the FTS doc count.
     db.prepare(
-      `DELETE FROM turns_fts WHERE rowid IN (SELECT rowid FROM turns WHERE session_id IN (${placeholders}))`,
+      `INSERT INTO turns_fts(turns_fts, rowid, content_text)
+       SELECT 'delete', t.rowid, t.content_text
+       FROM turns t
+       JOIN turns_fts_docsize d ON d.id = t.rowid
+       WHERE t.session_id IN (${placeholders})`,
     ).run(...sessionIds);
     db.prepare(`DELETE FROM turns WHERE session_id IN (${placeholders})`).run(...sessionIds);
     db.prepare(`DELETE FROM sessions WHERE id IN (${placeholders})`).run(...sessionIds);
@@ -1349,11 +1419,11 @@ export class LogIndex {
     const { query, terms, ftsTerms } = built;
     const db = this.db!;
 
-    const args: SQLInputValue[] = [query];
+    const args: SQLInputValue[] = [HIGHLIGHT_OPEN, HIGHLIGHT_CLOSE, query];
     let sql = `SELECT bm25(turns_fts) AS rank,
                       t.session_id AS sessionId,
                       t.seq AS seq,
-                      highlight(turns_fts, 0, '[', ']') AS hl
+                      snippet(turns_fts, 0, ?, ?, '…', 24) AS hl
                FROM turns_fts
                JOIN turns t ON t.rowid = turns_fts.rowid
                WHERE turns_fts MATCH ?`;
@@ -1472,7 +1542,7 @@ export class LogIndex {
         .map((s) => `[seq ${s.seq}] ${s.snippet.replace(/\s+/g, " ").trim()}`)
         .join(" | ");
       if (matchSummary.length > 400) {
-        matchSummary = `${matchSummary.slice(0, 397)}…`;
+        matchSummary = `${sliceUtf16HeadSafe(matchSummary, 397)}…`;
       }
 
       candidates.push({
@@ -1537,13 +1607,13 @@ export class LogIndex {
     const limit = clampFiniteInt(opts.limit, 10, 1, 100);
 
     const runFts = (ftsQuery: string): SearchHit[] => {
-      const args: SQLInputValue[] = [ftsQuery];
+      const args: SQLInputValue[] = [HIGHLIGHT_OPEN, HIGHLIGHT_CLOSE, ftsQuery];
       let sql = `SELECT bm25(turns_fts) AS rank,
                         t.rowid AS rowid, t.session_id AS sessionId, t.entry_id AS entryId,
                         t.seq AS seq, t.ts AS ts, t.type AS type, t.role AS role,
                         t.tool_name AS toolName,
                         t.is_on_active_branch AS isOnActiveBranch,
-                        highlight(turns_fts, 0, '[', ']') AS hl
+                        snippet(turns_fts, 0, ?, ?, '…', 48) AS hl
                  FROM turns_fts
                  JOIN turns t ON t.rowid = turns_fts.rowid
                  WHERE turns_fts MATCH ?`;

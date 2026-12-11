@@ -12,8 +12,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const HYBRID_DIR = "/Users/caleboller/work/bakeoff/hybrid";
+const HYBRID_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const pkgPath = path.join(HYBRID_DIR, "package.json");
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
 

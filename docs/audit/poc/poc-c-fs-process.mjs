@@ -29,11 +29,12 @@ import * as dns from "node:dns";
 import * as dgram from "node:dgram";
 import * as tls from "node:tls";
 import * as cp from "node:child_process";
-import { LogIndex } from "../../hybrid/src/indexer.ts";
-import { createToolHandlers } from "../../hybrid/src/tools.ts";
+import { fileURLToPath } from "node:url";
+import { LogIndex } from "../../../src/indexer.ts";
+import { createToolHandlers } from "../../../src/tools.ts";
 
-const HYBRID_DIR = "/Users/caleboller/work/bakeoff/hybrid";
-const BENCH_SESSIONS = "/Users/caleboller/work/bakeoff/adapter/DATA/sessions";
+const HYBRID_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const BENCH_SESSIONS = process.env.BENCH_SESSIONS ?? "";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "audit-poc-c-"));
 

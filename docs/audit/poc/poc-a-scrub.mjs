@@ -3,7 +3,7 @@
  * Over-Match Testing, Metadata Leakage, Truncation-Order Bypass, ReDoS,
  * and Verbatim Read Boundary.
  *
- * Strictly read-only against /Users/caleboller/work/bakeoff/hybrid/.
+ * Strictly read-only against the target repo.
  * Creates isolated synthetic fixtures in a temporary directory and cleans up.
  */
 
@@ -11,8 +11,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LogIndex } from "../../hybrid/src/indexer.ts";
-import { scrubSecrets } from "../../hybrid/src/scrub.ts";
+import { LogIndex } from "../../../src/indexer.ts";
+import { scrubSecrets } from "../../../src/scrub.ts";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "audit-poc-a-"));
 const sessionsDir = path.join(tmpRoot, "sessions");

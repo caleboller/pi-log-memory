@@ -233,3 +233,44 @@ test("scrub: github and slack tokens redacted", () => {
   assert.match(r.text, /\[redacted:github-token\]/);
   assert.match(r.text, /\[redacted:slack-token\]/);
 });
+
+test("metadata-only entries and empty toolResult/bashExecution are non-searchable (excluded from FTS)", () => {
+  const usage = parseLine(
+    JSON.stringify({
+      type: "usage",
+      id: "u1",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:00Z",
+      kind: "cache_warm",
+      usage: { input: 10, output: 5, cacheRead: 1000 },
+    }),
+  );
+  assert.equal(usage.ok, true);
+  assert.equal(usage.searchable, false);
+
+  const modelChange = parseLine(
+    JSON.stringify({
+      type: "model_change",
+      id: "mc1",
+      parentId: "u1",
+      timestamp: "2026-01-01T00:00:01Z",
+      provider: "openai",
+      modelId: "gpt-test",
+    }),
+  );
+  assert.equal(modelChange.ok, true);
+  assert.equal(modelChange.searchable, false);
+
+  const emptyTool = parseLine(
+    JSON.stringify({
+      type: "message",
+      id: "tr1",
+      parentId: "mc1",
+      timestamp: "2026-01-01T00:00:02Z",
+      message: { role: "toolResult", toolName: "bash", content: [] },
+    }),
+  );
+  assert.equal(emptyTool.ok, true);
+  assert.equal(emptyTool.searchable, false);
+  assert.equal(emptyTool.content, "");
+});

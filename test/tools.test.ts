@@ -82,7 +82,7 @@ test("session_start kicks off a background sync that completes", async () => {
   assert.equal(count, 3);
 });
 
-test("sessions_list tool returns fixture sessions", async () => {
+test("sessions_list tool returns fixture sessions and supports cwd and date-range filters", async () => {
   const pi = makeMockPi();
   factory(pi as never);
   const res = await pi.tools.get("sessions_list")!.execute("t1", { limit: 10 });
@@ -90,6 +90,28 @@ test("sessions_list tool returns fixture sessions", async () => {
   assert.equal(data.count, 3);
   const ids = data.sessions.map((s: { id: string }) => s.id);
   assert.ok(ids.includes("11111111-1111-4111-8111-111111111111"));
+
+  const byCwd = parseJson(
+    await pi.tools.get("sessions_list")!.execute("t2", { cwd: "proj-branched" }),
+  );
+  assert.equal(byCwd.count, 1);
+  assert.equal(byCwd.sessions[0].id, "22222222-2222-4222-8222-222222222222");
+
+  // LIKE wildcards in cwd are escaped
+  const wildCwd = parseJson(
+    await pi.tools.get("sessions_list")!.execute("t3", { cwd: "%" }),
+  );
+  assert.equal(wildCwd.count, 0);
+
+  // Date range (since + until) isolates February's branched session
+  const byRange = parseJson(
+    await pi.tools.get("sessions_list")!.execute("t4", {
+      since: "2026-02-01T00:00:00.000Z",
+      until: "2026-02-28T23:59:59.999Z",
+    }),
+  );
+  assert.equal(byRange.count, 1);
+  assert.equal(byRange.sessions[0].id, "22222222-2222-4222-8222-222222222222");
 });
 
 test("sessions_search tool returns ranked hits with snippets", async () => {

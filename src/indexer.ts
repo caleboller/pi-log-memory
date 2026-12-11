@@ -495,6 +495,49 @@ interface SyncFileDetail {
   treeRecomputed: boolean;
 }
 
+interface DiscoveredFile {
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+  ino: number | null;
+}
+
+interface FileStateRow {
+  size: number;
+  parsed_bytes: number;
+  parsed_lines: number;
+  mtime_ms: number;
+  ino: number | null;
+}
+
+interface PreparedTurn {
+  entryId: string | null;
+  parentId: string | null;
+  seq: number;
+  byteOffset: number;
+  byteLen: number;
+  ts: string | null;
+  type: string;
+  role: string | null;
+  toolName: string | null;
+  searchable: boolean;
+  scrubbedText: string;
+}
+
+interface PreparedChunk {
+  header: NonNullable<ParsedLine["header"]> | null;
+  scrubbedCwd: string | null;
+  scrubbedParent: string | null;
+  newName: string | null;
+  updatedTs: string | null;
+  turns: PreparedTurn[];
+  counts: { user: number; assistant: number; toolResults: number };
+  branchingDetected: boolean;
+  prevEntryId: string | null;
+  consumedBytes: number;
+  finalSeq: number;
+}
+
 export class LogIndex {
   private db: DatabaseSync | null = null;
   private roDb: DatabaseSync | null = null;
@@ -587,16 +630,29 @@ export class LogIndex {
     }
   }
 
-  private isContainedSessionFile(filePath: string, realRoot: string | null): boolean {
-    if (!realRoot) return false;
+  private inspectContainedSessionFile(
+    filePath: string,
+    realRoot: string | null,
+  ): DiscoveredFile | null {
+    if (!realRoot) return null;
     try {
       const lst = fs.lstatSync(filePath);
-      if (lst.isSymbolicLink() || !lst.isFile()) return false;
+      if (lst.isSymbolicLink() || !lst.isFile()) return null;
       const realTarget = fs.realpathSync(filePath);
-      return realTarget.startsWith(realRoot + path.sep);
+      if (!realTarget.startsWith(realRoot + path.sep)) return null;
+      return {
+        filePath,
+        size: lst.size,
+        mtimeMs: Math.floor(lst.mtimeMs),
+        ino: Number.isFinite(lst.ino) ? Math.floor(lst.ino) : null,
+      };
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  private isContainedSessionFile(filePath: string, realRoot: string | null): boolean {
+    return this.inspectContainedSessionFile(filePath, realRoot) !== null;
   }
 
   /** Open (lazily) the write connection and ensure schema. Idempotent; auto-heals corrupt/incomplete DBs. */
@@ -819,11 +875,11 @@ export class LogIndex {
   // ---------- discovery + sync ----------
 
   /**
-   * Find all session JSONL files under sessionsDir (one level of subdirs).
-   * Strictly rejects symlinks and enforces realpath containment within sessionsDir.
+   * Find all session JSONL files under sessionsDir (one level of subdirs) along
+   * with their already-verified lstat metadata, avoiding redundant syscalls in syncAll().
    */
-  discover(): string[] {
-    const out: string[] = [];
+  private discoverDetailed(): DiscoveredFile[] {
+    const out: DiscoveredFile[] = [];
     const realRoot = this.realSessionsRoot();
     if (!realRoot) return out;
     let dirs: string[];
@@ -858,8 +914,9 @@ export class LogIndex {
       for (const f of files.sort()) {
         if (!f.endsWith(".jsonl")) continue;
         const filePath = path.join(dir, f);
-        if (this.isContainedSessionFile(filePath, realRoot)) {
-          out.push(filePath);
+        const info = this.inspectContainedSessionFile(filePath, realRoot);
+        if (info) {
+          out.push(info);
         }
       }
     }
@@ -867,9 +924,37 @@ export class LogIndex {
   }
 
   /**
+   * Find all session JSONL files under sessionsDir (one level of subdirs).
+   * Strictly rejects symlinks and enforces realpath containment within sessionsDir.
+   */
+  discover(): string[] {
+    return this.discoverDetailed().map((e) => e.filePath);
+  }
+
+  private loadKnownFilesMap(db: DatabaseSync): Map<string, FileStateRow> {
+    const rows = db
+      .prepare("SELECT path, size, parsed_bytes, parsed_lines, mtime_ms, ino FROM files")
+      .all() as Array<FileStateRow & { path: string }>;
+    const map = new Map<string, FileStateRow>();
+    for (const r of rows) {
+      map.set(r.path, r);
+    }
+    return map;
+  }
+
+  private isUnchangedStat(entry: DiscoveredFile, row: FileStateRow | undefined): boolean {
+    return Boolean(
+      row &&
+        entry.size === row.size &&
+        entry.mtimeMs === row.mtime_ms &&
+        (row.ino == null || entry.ino === row.ino),
+    );
+  }
+
+  /**
    * Full sync pass: discover files, drop vanished ones, sync changed ones.
-   * Unchanged files are skipped by a cheap stat comparison. Safe to call
-   * before every tool invocation ("delta sync"). Synchronous; use
+   * Unchanged files are skipped via a single bulk files-table snapshot + in-memory
+   * stat check (zero extra syscalls or per-file SQL queries). Synchronous; use
    * syncAllAsync() from the extension so the event loop keeps breathing.
    */
   syncAll(): SyncSummary {
@@ -886,16 +971,13 @@ export class LogIndex {
       durationMs: 0,
       errors: [],
     };
-    const found = this.discover();
+    const found = this.discoverDetailed();
     summary.discovered = found.length;
-    const foundSet = new Set(found);
+    const foundSet = new Set(found.map((e) => e.filePath));
+    const knownFiles = this.loadKnownFilesMap(db);
 
     // Drop index rows for files that no longer exist.
-    const known = db
-      .prepare("SELECT path FROM files")
-      .all()
-      .map((r) => (r as { path: string }).path);
-    for (const p of known) {
+    for (const p of knownFiles.keys()) {
       if (!foundSet.has(p)) {
         try {
           this.removeSessionForFile(p);
@@ -906,28 +988,32 @@ export class LogIndex {
       }
     }
 
-    for (const file of found) {
+    for (const entry of found) {
+      if (this.isUnchangedStat(entry, knownFiles.get(entry.filePath))) {
+        summary.skippedUnchanged++;
+        continue;
+      }
       try {
-        const res = this.syncFileDetailed(file);
+        const res = this.syncFileDetailed(entry.filePath, entry, knownFiles.get(entry.filePath));
         summary.turnsAdded += res.turnsAdded;
         if (res.treeRecomputed) summary.treeRecomputes++;
-        if (res.status === "synced") summary.synced.push(file);
-        else if (res.status === "rebuilt") summary.rebuilt.push(file);
-        else if (res.status === "removed") summary.removed.push(file);
+        if (res.status === "synced") summary.synced.push(entry.filePath);
+        else if (res.status === "rebuilt") summary.rebuilt.push(entry.filePath);
+        else if (res.status === "removed") summary.removed.push(entry.filePath);
         else summary.skippedUnchanged++;
       } catch (e) {
-        summary.errors.push({ file, error: (e as Error).message });
+        summary.errors.push({ file: entry.filePath, error: (e as Error).message });
       }
     }
     summary.durationMs = Date.now() - startMs;
     return summary;
   }
 
-  /** Async variant: same pass, but yields to the event loop between files
+  /** Async variant: same pass, but yields to the event loop between changed files
    *  so a big session tree can't stall the TUI at startup. */
   async syncAllAsync(): Promise<SyncSummary> {
     const startMs = Date.now();
-    const found = this.discover();
+    const found = this.discoverDetailed();
     const summary: SyncSummary = {
       discovered: found.length,
       synced: [],
@@ -939,13 +1025,10 @@ export class LogIndex {
       durationMs: 0,
       errors: [],
     };
-    this.open();
-    const foundSet = new Set(found);
-    const known = (this.db as DatabaseSync)
-      .prepare("SELECT path FROM files")
-      .all()
-      .map((r) => (r as { path: string }).path);
-    for (const p of known) {
+    const db = this.open();
+    const foundSet = new Set(found.map((e) => e.filePath));
+    const knownFiles = this.loadKnownFilesMap(db);
+    for (const p of knownFiles.keys()) {
       if (!foundSet.has(p)) {
         try {
           this.removeSessionForFile(p);
@@ -955,18 +1038,22 @@ export class LogIndex {
         }
       }
     }
-    for (const file of found) {
+    for (const entry of found) {
       if (this.closed) break;
+      if (this.isUnchangedStat(entry, knownFiles.get(entry.filePath))) {
+        summary.skippedUnchanged++;
+        continue;
+      }
       try {
-        const res = this.syncFileDetailed(file);
+        const res = this.syncFileDetailed(entry.filePath, entry, knownFiles.get(entry.filePath));
         summary.turnsAdded += res.turnsAdded;
         if (res.treeRecomputed) summary.treeRecomputes++;
-        if (res.status === "synced") summary.synced.push(file);
-        else if (res.status === "rebuilt") summary.rebuilt.push(file);
-        else if (res.status === "removed") summary.removed.push(file);
+        if (res.status === "synced") summary.synced.push(entry.filePath);
+        else if (res.status === "rebuilt") summary.rebuilt.push(entry.filePath);
+        else if (res.status === "removed") summary.removed.push(entry.filePath);
         else summary.skippedUnchanged++;
       } catch (e) {
-        summary.errors.push({ file, error: (e as Error).message });
+        summary.errors.push({ file: entry.filePath, error: (e as Error).message });
       }
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
@@ -979,70 +1066,285 @@ export class LogIndex {
     return this.syncFileDetailed(filePath).status;
   }
 
-  private syncFileDetailed(filePath: string): SyncFileDetail {
+  /**
+   * Read, parse, and secret-scrub a file chunk outside any SQLite write lock so
+   * multi-process concurrency only holds BEGIN IMMEDIATE during fast SQLite writes.
+   */
+  private prepareChunkFromDisk(
+    filePath: string,
+    fileSize: number,
+    baseOffset: number,
+    startSeq: number,
+    initialPrevEntryId: string | null,
+  ): PreparedChunk {
+    let buf: Buffer;
+    if (baseOffset === 0) {
+      buf = readWholeFile(filePath, fileSize);
+    } else {
+      const fd = fs.openSync(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
+      try {
+        const length = Math.max(0, fileSize - baseOffset);
+        const rawBuf = Buffer.allocUnsafe(length);
+        let read = 0;
+        while (read < length) {
+          const n = fs.readSync(fd, rawBuf, read, length - read, baseOffset + read);
+          if (n <= 0) break;
+          read += n;
+        }
+        buf = rawBuf.subarray(0, read);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    const lines = splitLines(buf);
+    if (lines.length === 0 && buf.length === 0) {
+      return {
+        header: null,
+        scrubbedCwd: null,
+        scrubbedParent: null,
+        newName: null,
+        updatedTs: null,
+        turns: [],
+        counts: { user: 0, assistant: 0, toolResults: 0 },
+        branchingDetected: false,
+        prevEntryId: initialPrevEntryId,
+        consumedBytes: baseOffset,
+        finalSeq: startSeq,
+      };
+    }
+
+    // Trailing partial line (no final \n): consume only if it parses as a complete JSON object.
+    if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) {
+      const tailStart = lines.length ? lines[lines.length - 1].end : 0;
+      try {
+        const obj = JSON.parse(buf.subarray(tailStart, buf.length).toString("utf8"));
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          lines.push({ start: tailStart, end: buf.length });
+        }
+      } catch {
+        // leave unconsumed; parsed_bytes stops before the tail
+      }
+    }
+
+    let header: NonNullable<ParsedLine["header"]> | null = null;
+    let scrubbedCwd: string | null = null;
+    let scrubbedParent: string | null = null;
+    let newName: string | null = null;
+    let updatedTs: string | null = null;
+    let prevEntryId: string | null = initialPrevEntryId;
+    let seq = startSeq;
+    let consumedBytes = baseOffset;
+    let branchingDetected = false;
+    const counts = { user: 0, assistant: 0, toolResults: 0 };
+    const turns: PreparedTurn[] = [];
+
+    for (const line of lines) {
+      let raw = buf.subarray(line.start, line.end).toString("utf8");
+      const byteOffset = consumedBytes;
+      const byteLen = line.end - line.start;
+
+      // FIND-10: leading bare newline appended after an already-consumed non-newline-terminated line.
+      if (baseOffset > 0 && seq === startSeq && raw.trim().length === 0) {
+        consumedBytes += byteLen;
+        continue;
+      }
+
+      // FIND-08: strip UTF-8 BOM on line 0 so the session header parses cleanly.
+      if (seq === 0 && raw.charCodeAt(0) === 0xfeff) {
+        raw = raw.slice(1);
+      }
+
+      // FIND-01: skip truncation in parseLine so secrets straddling 256 KB are scrubbed first.
+      const parsed: ParsedLine = parseLine(raw, { seq, prevEntryId, skipTruncate: true });
+
+      if (parsed.ok && parsed.type === "session" && parsed.header && !header) {
+        header = parsed.header;
+        scrubbedCwd = parsed.header.cwd ? scrubSecrets(parsed.header.cwd).text : null;
+        scrubbedParent = parsed.header.parentSession
+          ? scrubSecrets(parsed.header.parentSession).text
+          : null;
+      }
+      if (parsed.sessionUpdate?.name !== undefined) {
+        newName = scrubSecrets(parsed.sessionUpdate.name).text;
+      }
+      if (parsed.ts && (!updatedTs || parsed.ts > updatedTs)) updatedTs = parsed.ts;
+
+      if (parsed.ok && parsed.type !== "session") {
+        if (prevEntryId !== null && parsed.parentId !== prevEntryId) {
+          branchingDetected = true;
+        }
+        const role = parsed.role;
+        if (role === "user") counts.user++;
+        else if (role === "assistant") counts.assistant++;
+        else if (role === "toolResult") counts.toolResults++;
+
+        const scrubbedText = truncateContent(scrubSecrets(parsed.content).text);
+        turns.push({
+          entryId: parsed.entryId,
+          parentId: parsed.parentId,
+          seq,
+          byteOffset,
+          byteLen,
+          ts: parsed.ts,
+          type: parsed.type,
+          role,
+          toolName: parsed.toolName,
+          searchable: parsed.searchable,
+          scrubbedText,
+        });
+        if (parsed.entryId !== null) {
+          prevEntryId = parsed.entryId;
+        }
+      }
+      seq++;
+      consumedBytes += byteLen;
+    }
+
+    return {
+      header,
+      scrubbedCwd,
+      scrubbedParent,
+      newName,
+      updatedTs,
+      turns,
+      counts,
+      branchingDetected,
+      prevEntryId,
+      consumedBytes,
+      finalSeq: seq,
+    };
+  }
+
+  private syncFileDetailed(
+    filePath: string,
+    prevalidated?: DiscoveredFile,
+    preloadedRow?: FileStateRow,
+  ): SyncFileDetail {
     const db = this.ensureOpen();
-    let st: fs.Stats;
+    let entry: DiscoveredFile;
+    if (prevalidated) {
+      entry = prevalidated;
+    } else {
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(filePath);
+      } catch {
+        this.removeSessionForFile(filePath);
+        return { status: "removed", turnsAdded: 0, treeRecomputed: false };
+      }
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
+      }
+      if (!this.isContainedSessionFile(filePath, this.realSessionsRoot())) {
+        return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
+      }
+      entry = {
+        filePath,
+        size: st.size,
+        mtimeMs: Math.floor(st.mtimeMs),
+        ino: Number.isFinite(st.ino) ? Math.floor(st.ino) : null,
+      };
+    }
+
+    const fastRow =
+      preloadedRow ??
+      (db
+        .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms, ino FROM files WHERE path = ?")
+        .get(filePath) as FileStateRow | undefined);
+
+    if (this.isUnchangedStat(entry, fastRow)) {
+      return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
+    }
+
+    // Speculatively read, parse, and scrub OUTSIDE the SQLite write lock.
+    const specInodeChanged = Boolean(
+      fastRow && fastRow.ino != null && entry.ino != null && entry.ino !== fastRow.ino,
+    );
+    const specNeedsRebuild =
+      !fastRow ||
+      specInodeChanged ||
+      entry.size < fastRow.parsed_bytes ||
+      (entry.size === fastRow.parsed_bytes && entry.mtimeMs !== fastRow.mtime_ms);
+
+    const specBaseOffset = specNeedsRebuild ? 0 : fastRow!.parsed_bytes;
+    const specStartSeq = specNeedsRebuild ? 0 : fastRow!.parsed_lines;
+    const specPrevLeaf = specNeedsRebuild
+      ? null
+      : ((
+          db
+            .prepare("SELECT active_leaf_id FROM sessions WHERE file_path = ? LIMIT 1")
+            .get(filePath) as { active_leaf_id: string | null } | undefined
+        )?.active_leaf_id ?? null);
+
+    let prepared: PreparedChunk;
     try {
-      st = fs.lstatSync(filePath);
-    } catch {
-      this.removeSessionForFile(filePath);
-      return { status: "removed", turnsAdded: 0, treeRecomputed: false };
-    }
-    if (st.isSymbolicLink() || !st.isFile()) {
-      return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
-    }
-    if (!this.isContainedSessionFile(filePath, this.realSessionsRoot())) {
-      return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
-    }
-
-    const mtimeMs = Math.floor(st.mtimeMs);
-    const ino = Number.isFinite(st.ino) ? Math.floor(st.ino) : null;
-
-    // Cheap lock-free fast path when file size, mtime, and inode match last observed state.
-    // Compares st.size against fastRow.size (not parsed_bytes) so files with a stalled
-    // partial trailing line don't re-enter a write transaction on every delta sync.
-    const fastRow = db
-      .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms, ino FROM files WHERE path = ?")
-      .get(filePath) as
-      | { size: number; parsed_bytes: number; parsed_lines: number; mtime_ms: number; ino: number | null }
-      | undefined;
-    if (
-      fastRow &&
-      st.size === fastRow.size &&
-      mtimeMs === fastRow.mtime_ms &&
-      (fastRow.ino == null || ino === fastRow.ino)
-    ) {
-      return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
+      prepared = this.prepareChunkFromDisk(
+        filePath,
+        entry.size,
+        specBaseOffset,
+        specStartSeq,
+        specPrevLeaf,
+      );
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.removeSessionForFile(filePath);
+        return { status: "removed", turnsAdded: 0, treeRecomputed: false };
+      }
+      throw e;
     }
 
-    // Serialize check + reset + ingest inside ONE BEGIN IMMEDIATE transaction (FIND-03).
+    // Serialize watermark re-check + reset + batched inserts inside ONE BEGIN IMMEDIATE transaction (FIND-03).
     const detail = withImmediateTx(db, (): SyncFileDetail => {
       const row = db
         .prepare("SELECT size, parsed_bytes, parsed_lines, mtime_ms, ino FROM files WHERE path = ?")
-        .get(filePath) as
-        | { size: number; parsed_bytes: number; parsed_lines: number; mtime_ms: number; ino: number | null }
-        | undefined;
+        .get(filePath) as FileStateRow | undefined;
 
-      const inodeChanged = Boolean(row && row.ino != null && ino != null && ino !== row.ino);
+      const inodeChanged = Boolean(row && row.ino != null && entry.ino != null && entry.ino !== row.ino);
       const needsRebuild =
         !row ||
         inodeChanged ||
-        st.size < row.parsed_bytes ||
-        (st.size === row.parsed_bytes && mtimeMs !== row.mtime_ms);
+        entry.size < row.parsed_bytes ||
+        (entry.size === row.parsed_bytes && entry.mtimeMs !== row.mtime_ms);
 
-      if (
-        row &&
-        !needsRebuild &&
-        st.size === row.size &&
-        mtimeMs === row.mtime_ms
-      ) {
+      if (row && !needsRebuild && entry.size === row.size && entry.mtimeMs === row.mtime_ms) {
         return { status: "unchanged", turnsAdded: 0, treeRecomputed: false };
+      }
+
+      const actualBaseOffset = needsRebuild ? 0 : row!.parsed_bytes;
+      const actualStartSeq = needsRebuild ? 0 : row!.parsed_lines;
+      let chunk = prepared;
+      if (
+        needsRebuild !== specNeedsRebuild ||
+        actualBaseOffset !== specBaseOffset ||
+        actualStartSeq !== specStartSeq
+      ) {
+        // Rare concurrent watermark shift while parsing: re-prepare against authoritative watermark.
+        const actualPrevLeaf = needsRebuild
+          ? null
+          : ((
+              db
+                .prepare("SELECT active_leaf_id FROM sessions WHERE file_path = ? LIMIT 1")
+                .get(filePath) as { active_leaf_id: string | null } | undefined
+            )?.active_leaf_id ?? null);
+        chunk = this.prepareChunkFromDisk(
+          filePath,
+          entry.size,
+          actualBaseOffset,
+          actualStartSeq,
+          actualPrevLeaf,
+        );
       }
 
       if (needsRebuild) {
         this.resetFileStateInTx(filePath, row ? this.sessionIdsForFile(filePath) : []);
-        const buf = readWholeFile(filePath, st.size);
-        const res = this.ingestInTx(filePath, buf, 0, 0, st.size, mtimeMs, ino);
+        const res = this.commitPreparedChunkInTx(
+          filePath,
+          chunk,
+          entry.size,
+          entry.mtimeMs,
+          entry.ino,
+        );
         return {
           status: "rebuilt",
           turnsAdded: res.turnsAdded,
@@ -1050,29 +1352,12 @@ export class LogIndex {
         };
       }
 
-      const fd = fs.openSync(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
-      let slice: Buffer;
-      try {
-        const length = st.size - row!.parsed_bytes;
-        const buf = Buffer.allocUnsafe(length);
-        let read = 0;
-        while (read < length) {
-          const n = fs.readSync(fd, buf, read, length - read, row!.parsed_bytes + read);
-          if (n <= 0) break;
-          read += n;
-        }
-        slice = buf.subarray(0, read);
-      } finally {
-        fs.closeSync(fd);
-      }
-      const res = this.ingestInTx(
+      const res = this.commitPreparedChunkInTx(
         filePath,
-        slice,
-        row!.parsed_bytes,
-        row!.parsed_lines,
-        st.size,
-        mtimeMs,
-        ino,
+        chunk,
+        entry.size,
+        entry.mtimeMs,
+        entry.ino,
       );
       return {
         status: "synced",
@@ -1142,57 +1427,34 @@ export class LogIndex {
   }
 
   /**
-   * Core ingestion: walk complete lines in `buf` (which starts at
-   * `baseOffset` in the file), starting at line index `startSeq`.
-   * Must be invoked inside an active BEGIN IMMEDIATE transaction.
+   * Commit a pre-parsed, pre-scrubbed chunk inside an active BEGIN IMMEDIATE transaction.
+   * Performs pure SQLite writes only (zero disk I/O, JSON parsing, or regex scrubbing).
    */
-  private ingestInTx(
+  private commitPreparedChunkInTx(
     filePath: string,
-    buf: Buffer,
-    baseOffset: number,
-    startSeq: number,
+    chunk: PreparedChunk,
     fileSize: number,
     mtimeMs: number,
     ino: number | null,
   ): { turnsAdded: number; treeRecomputed: boolean } {
     const db = this.db!;
-    const lines = splitLines(buf);
-    if (lines.length === 0 && buf.length === 0) {
-      this.updateFilesRow(filePath, fileSize, baseOffset, startSeq, mtimeMs, ino);
-      return { turnsAdded: 0, treeRecomputed: false };
-    }
-
-    // Trailing partial line (no final \n): consume it only if it parses as a
-    // complete JSON object. Valid JSON is structurally complete, so this is
-    // safe; garbage left mid-write stays unconsumed for the next sync.
-    if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) {
-      const tailStart = lines.length ? lines[lines.length - 1].end : 0;
-      try {
-        const obj = JSON.parse(buf.subarray(tailStart, buf.length).toString("utf8"));
-        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-          lines.push({ start: tailStart, end: buf.length });
-        }
-      } catch {
-        // leave unconsumed; parsed_bytes stops before the tail
-      }
-    }
-
-    // On an append chunk the header line is not re-parsed; resolve the
-    // session id and previous active leaf from the existing index row instead.
     const existing = db
-      .prepare("SELECT id, active_leaf_id FROM sessions WHERE file_path = ? LIMIT 1")
-      .get(filePath) as { id: string; active_leaf_id: string | null } | undefined;
+      .prepare("SELECT id FROM sessions WHERE file_path = ? LIMIT 1")
+      .get(filePath) as { id: string } | undefined;
     let sessionId: string | null = existing?.id ?? null;
-    let prevEntryId: string | null = existing?.active_leaf_id ?? null;
     let sessionRowEnsured = Boolean(existing);
-    let seq = startSeq;
-    let consumedBytes = baseOffset;
-    let updatedTs: string | null = null;
-    let turnsAdded = 0;
-    let branchingDetected = false;
-    let treeRecomputed = false;
-    const counts = { user: 0, assistant: 0, toolResults: 0 };
-    let newName: string | null = null;
+
+    if (chunk.header && !sessionId) {
+      const rawId = chunk.header.id || deriveSessionIdFromFilename(filePath);
+      sessionId = this.resolveUniqueSessionIdInTx(rawId, filePath);
+      this.upsertSessionHeader(
+        filePath,
+        { ...chunk.header, id: sessionId },
+        chunk.scrubbedCwd,
+        chunk.scrubbedParent,
+      );
+      sessionRowEnsured = true;
+    }
 
     const insertTurn = db.prepare(
       `INSERT INTO turns (session_id, entry_id, parent_id, seq, byte_offset, byte_len, ts, type, role, tool_name, is_on_active_branch, chars, content_text)
@@ -1202,91 +1464,42 @@ export class LogIndex {
       "INSERT INTO turns_fts (rowid, content_text) VALUES (?, ?)",
     );
 
-    for (const line of lines) {
-      let raw = buf.subarray(line.start, line.end).toString("utf8");
-      const byteOffset = consumedBytes;
-      const byteLen = line.end - line.start;
-
-      // FIND-10: a leading bare newline appended after an already-consumed
-      // non-newline-terminated JSON line must advance byte offset without
-      // incrementing seq.
-      if (baseOffset > 0 && seq === startSeq && raw.trim().length === 0) {
-        consumedBytes += byteLen;
-        continue;
+    if (chunk.turns.length > 0) {
+      if (!sessionId) {
+        sessionId = this.resolveUniqueSessionIdInTx(deriveSessionIdFromFilename(filePath), filePath);
       }
-
-      // FIND-08: strip UTF-8 BOM on line 0 so the session header parses cleanly.
-      if (seq === 0 && raw.charCodeAt(0) === 0xfeff) {
-        raw = raw.slice(1);
-      }
-
-      // FIND-01: skip truncation in parseLine so secrets (e.g. PEM keys straddling
-      // the 256 KB boundary) are scrubbed BEFORE tail-truncation.
-      const parsed: ParsedLine = parseLine(raw, { seq, prevEntryId, skipTruncate: true });
-
-      if (parsed.ok && parsed.type === "session" && parsed.header && !sessionId) {
-        const rawId = parsed.header.id || deriveSessionIdFromFilename(filePath);
-        sessionId = this.resolveUniqueSessionIdInTx(rawId, filePath);
-        this.upsertSessionHeader(filePath, { ...parsed.header, id: sessionId });
+      if (!sessionRowEnsured) {
+        const firstTs = chunk.turns[0].ts;
+        db.prepare(
+          `INSERT OR IGNORE INTO sessions (id, file_path, cwd, project, version, started_at, updated_at)
+           VALUES (?, ?, NULL, ?, 1, ?, ?)`,
+        ).run(sessionId, filePath, projectSlug(filePath), firstTs, firstTs);
         sessionRowEnsured = true;
       }
-      if (parsed.sessionUpdate?.name !== undefined) {
-        // FIND-01: scrub session metadata name before storing in sessions.name.
-        newName = scrubSecrets(parsed.sessionUpdate.name).text;
-      }
-      if (parsed.ts && (!updatedTs || parsed.ts > updatedTs)) updatedTs = parsed.ts;
 
-      if (parsed.ok && parsed.type !== "session") {
-        if (!sessionId) {
-          sessionId = this.resolveUniqueSessionIdInTx(deriveSessionIdFromFilename(filePath), filePath);
-        }
-        if (!sessionRowEnsured) {
-          db.prepare(
-            `INSERT OR IGNORE INTO sessions (id, file_path, cwd, project, version, started_at, updated_at)
-             VALUES (?, ?, NULL, ?, 1, ?, ?)`,
-          ).run(sessionId, filePath, projectSlug(filePath), parsed.ts, parsed.ts);
-          sessionRowEnsured = true;
-        }
-
-        // Branch-event detection: non-linear parentId (branch switch or multi-root).
-        if (prevEntryId !== null && parsed.parentId !== prevEntryId) {
-          branchingDetected = true;
-        }
-
-        const role = parsed.role;
-        if (role === "user") counts.user++;
-        else if (role === "assistant") counts.assistant++;
-        else if (role === "toolResult") counts.toolResults++;
-
-        // Scrub BEFORE tail-truncating so straddling secrets are fully redacted.
-        const scrubbedText = truncateContent(scrubSecrets(parsed.content).text);
+      for (const t of chunk.turns) {
         const info = insertTurn.run(
           sessionId,
-          parsed.entryId,
-          parsed.parentId,
-          seq,
-          byteOffset,
-          byteLen,
-          parsed.ts,
-          parsed.type,
-          role,
-          parsed.toolName,
-          scrubbedText.length,
-          scrubbedText,
+          t.entryId,
+          t.parentId,
+          t.seq,
+          t.byteOffset,
+          t.byteLen,
+          t.ts,
+          t.type,
+          t.role,
+          t.toolName,
+          t.scrubbedText.length,
+          t.scrubbedText,
         );
         const rowid = Number(info.lastInsertRowid);
-        if (parsed.searchable && scrubbedText.length > 0) {
-          insertFts.run(rowid, scrubbedText);
+        if (t.searchable && t.scrubbedText.length > 0) {
+          insertFts.run(rowid, t.scrubbedText);
         }
-        if (parsed.entryId !== null) {
-          prevEntryId = parsed.entryId;
-        }
-        turnsAdded++;
       }
-      seq++;
-      consumedBytes = consumedBytes + byteLen;
     }
 
+    let treeRecomputed = false;
     if (sessionId && sessionRowEnsured) {
       db.prepare(
         `UPDATE sessions SET
@@ -1303,27 +1516,27 @@ export class LogIndex {
            active_leaf_id = COALESCE(?, active_leaf_id)
          WHERE id = ?`,
       ).run(
-        newName,
-        updatedTs,
-        updatedTs,
-        updatedTs,
-        turnsAdded,
-        counts.user,
-        counts.assistant,
-        counts.toolResults,
-        prevEntryId,
+        chunk.newName,
+        chunk.updatedTs,
+        chunk.updatedTs,
+        chunk.updatedTs,
+        chunk.turns.length,
+        chunk.counts.user,
+        chunk.counts.assistant,
+        chunk.counts.toolResults,
+        chunk.prevEntryId,
         sessionId,
       );
 
       // Recompute active-branch flags ONLY when a branch event was observed.
-      if (branchingDetected) {
+      if (chunk.branchingDetected) {
         this.recomputeTreeFlags(sessionId);
         treeRecomputed = true;
       }
     }
 
-    this.updateFilesRow(filePath, fileSize, consumedBytes, seq, mtimeMs, ino);
-    return { turnsAdded, treeRecomputed };
+    this.updateFilesRow(filePath, fileSize, chunk.consumedBytes, chunk.finalSeq, mtimeMs, ino);
+    return { turnsAdded: chunk.turns.length, treeRecomputed };
   }
 
   /**
@@ -1395,9 +1608,24 @@ export class LogIndex {
     );
   }
 
-  private upsertSessionHeader(filePath: string, header: NonNullable<ParsedLine["header"]>): void {
-    const scrubbedCwd = header.cwd ? scrubSecrets(header.cwd).text : null;
-    const scrubbedParent = header.parentSession ? scrubSecrets(header.parentSession).text : null;
+  private upsertSessionHeader(
+    filePath: string,
+    header: NonNullable<ParsedLine["header"]>,
+    preScrubbedCwd?: string | null,
+    preScrubbedParent?: string | null,
+  ): void {
+    const scrubbedCwd =
+      preScrubbedCwd !== undefined
+        ? preScrubbedCwd
+        : header.cwd
+          ? scrubSecrets(header.cwd).text
+          : null;
+    const scrubbedParent =
+      preScrubbedParent !== undefined
+        ? preScrubbedParent
+        : header.parentSession
+          ? scrubSecrets(header.parentSession).text
+          : null;
     this.db!.prepare(
       `INSERT INTO sessions (id, file_path, cwd, project, version, parent_session, started_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1445,8 +1673,10 @@ export class LogIndex {
 
   listSessions(opts?: {
     project?: string;
+    cwd?: string;
     nameContains?: string;
     since?: string;
+    until?: string;
     limit?: number;
   }): SessionRow[] {
     this.ensureOpen();
@@ -1456,6 +1686,10 @@ export class LogIndex {
       clauses.push("project = ?");
       args.push(opts.project);
     }
+    if (opts?.cwd) {
+      clauses.push("cwd LIKE ? ESCAPE '\\'");
+      args.push(`%${escapeLikePattern(opts.cwd)}%`);
+    }
     if (opts?.nameContains) {
       clauses.push("name LIKE ? ESCAPE '\\'");
       args.push(`%${escapeLikePattern(opts.nameContains)}%`);
@@ -1463,6 +1697,10 @@ export class LogIndex {
     if (opts?.since) {
       clauses.push("updated_at >= ?");
       args.push(opts.since);
+    }
+    if (opts?.until) {
+      clauses.push("updated_at <= ?");
+      args.push(opts.until);
     }
     const limit = clampFiniteInt(opts?.limit, 50, 1, 500);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -1482,10 +1720,11 @@ export class LogIndex {
   }
 
   /**
-   * Session-level BM25 rollup over a relaxed OR query. Aggregates turn hits per
-   * session using exact Porter-stemmed distinct-term coverage, top-3 weighted
-   * turn BM25 scores, and log-density boost so broad/cross-turn queries surface
-   * the strongest sessions for whole-session reading.
+   * Session-level BM25 rollup over relaxed per-term FTS queries. Queries each
+   * term with a dedicated per-term budget (preventing single-term spam from
+   * starving cross-turn multi-term sessions under a single LIMIT 250), then
+   * ranks sessions by exact Porter-stemmed term coverage, top-3 weighted BM25
+   * turn scores, and log-density boost.
    */
   private searchSessionsFallback(
     rawQuery: string,
@@ -1497,90 +1736,104 @@ export class LogIndex {
     }
     const { query, terms, ftsTerms } = built;
     const db = this.db!;
+    const termsToCheck = Math.min(ftsTerms.length, 8);
+    const perTermLimit = termsToCheck === 1 ? 250 : Math.max(50, Math.ceil(250 / termsToCheck));
 
-    const args: SQLInputValue[] = [HIGHLIGHT_OPEN, HIGHLIGHT_CLOSE, query];
-    let sql = `SELECT bm25(turns_fts) AS rank,
-                      t.session_id AS sessionId,
-                      t.seq AS seq,
-                      snippet(turns_fts, 0, ?, ?, '…', 24) AS hl
-               FROM turns_fts
-               JOIN turns t ON t.rowid = turns_fts.rowid
-               WHERE turns_fts MATCH ?`;
+    let turnSql = `SELECT bm25(turns_fts) AS rank,
+                          t.session_id AS sessionId,
+                          t.seq AS seq,
+                          snippet(turns_fts, 0, ?, ?, '…', 24) AS hl
+                   FROM turns_fts
+                   JOIN turns t ON t.rowid = turns_fts.rowid
+                   WHERE turns_fts MATCH ?`;
     if (opts.activeBranchOnly) {
-      sql += " AND t.is_on_active_branch = 1";
+      turnSql += " AND t.is_on_active_branch = 1";
     }
-    sql += " ORDER BY rank LIMIT 250";
-
-    let rows: Array<{ rank: number; sessionId: string; seq: number; hl: string }>;
-    try {
-      rows = db.prepare(sql).all(...args) as typeof rows;
-    } catch {
-      return { query, candidates: [] };
-    }
-    if (rows.length === 0) {
-      return { query, candidates: [] };
-    }
+    turnSql += " ORDER BY rank LIMIT ?";
+    const turnStmt = db.prepare(turnSql);
 
     interface SessionAgg {
       sessionId: string;
-      scores: number[];
-      matchedTurns: number;
+      turnBest: Map<number, { score: number; bestTermScore: number; snippet: string }>;
       minSeq: number;
       maxSeq: number;
-      bestSeq: number;
-      topSnippets: Array<{ seq: number; snippet: string }>;
-      matchedTerms: string[];
+      matchedTermSet: Set<string>;
     }
 
     const bySession = new Map<string, SessionAgg>();
-    for (const r of rows) {
-      const posScore = Math.max(0, -Number(r.rank));
-      let agg = bySession.get(r.sessionId);
-      if (!agg) {
-        agg = {
-          sessionId: r.sessionId,
-          scores: [],
-          matchedTurns: 0,
-          minSeq: r.seq,
-          maxSeq: r.seq,
-          bestSeq: r.seq,
-          topSnippets: [],
-          matchedTerms: [],
-        };
-        bySession.set(r.sessionId, agg);
+    for (let i = 0; i < termsToCheck; i++) {
+      let termRows: Array<{ rank: number; sessionId: string; seq: number; hl: string }>;
+      try {
+        termRows = turnStmt.all(
+          HIGHLIGHT_OPEN,
+          HIGHLIGHT_CLOSE,
+          ftsTerms[i],
+          perTermLimit,
+        ) as typeof termRows;
+      } catch {
+        continue;
       }
-      agg.scores.push(posScore);
-      agg.matchedTurns++;
-      if (r.seq < agg.minSeq) agg.minSeq = r.seq;
-      if (r.seq > agg.maxSeq) agg.maxSeq = r.seq;
-      if (agg.topSnippets.length < 2 && !agg.topSnippets.some((s) => s.seq === r.seq)) {
-        agg.topSnippets.push({ seq: r.seq, snippet: makeSnippet(r.hl, 60, 120) });
+      for (const r of termRows) {
+        const posScore = Math.max(0, -Number(r.rank));
+        let agg = bySession.get(r.sessionId);
+        if (!agg) {
+          agg = {
+            sessionId: r.sessionId,
+            turnBest: new Map(),
+            minSeq: r.seq,
+            maxSeq: r.seq,
+            matchedTermSet: new Set(),
+          };
+          bySession.set(r.sessionId, agg);
+        }
+        agg.matchedTermSet.add(terms[i]);
+        if (r.seq < agg.minSeq) agg.minSeq = r.seq;
+        if (r.seq > agg.maxSeq) agg.maxSeq = r.seq;
+        const prev = agg.turnBest.get(r.seq);
+        if (!prev) {
+          agg.turnBest.set(r.seq, {
+            score: posScore,
+            bestTermScore: posScore,
+            snippet: makeSnippet(r.hl, 60, 120),
+          });
+        } else {
+          // Sum per-term BM25 contributions on the same turn (matching SQLite's
+          // additive OR bm25()), while keeping the snippet from the strongest term.
+          prev.score += posScore;
+          if (posScore > prev.bestTermScore) {
+            prev.bestTermScore = posScore;
+            prev.snippet = makeSnippet(r.hl, 60, 120);
+          }
+        }
       }
     }
 
-    // Exact per-term coverage using SQLite's Porter FTS5 index (capped at 8 terms).
-    const termsToCheck = Math.min(ftsTerms.length, 8);
-    if (termsToCheck === 1) {
-      for (const agg of bySession.values()) {
-        agg.matchedTerms.push(terms[0]);
-      }
-    } else {
-      const termSql = opts.activeBranchOnly
+    if (bySession.size === 0) {
+      return { query, candidates: [] };
+    }
+
+    // Complete exact per-term coverage across candidate sessions (handles cases
+    // where a session ranked in top-K for one term and outside top-K for another).
+    const sessionIds = [...bySession.keys()];
+    const placeholders = sessionIds.map(() => "?").join(",");
+    if (termsToCheck > 1) {
+      const covSql = opts.activeBranchOnly
         ? `SELECT DISTINCT t.session_id AS sessionId
            FROM turns_fts
            JOIN turns t ON t.rowid = turns_fts.rowid
-           WHERE turns_fts MATCH ? AND t.is_on_active_branch = 1`
+           WHERE turns_fts MATCH ? AND t.is_on_active_branch = 1 AND t.session_id IN (${placeholders})`
         : `SELECT DISTINCT t.session_id AS sessionId
            FROM turns_fts
            JOIN turns t ON t.rowid = turns_fts.rowid
-           WHERE turns_fts MATCH ?`;
-      const termStmt = db.prepare(termSql);
+           WHERE turns_fts MATCH ? AND t.session_id IN (${placeholders})`;
+      const covStmt = db.prepare(covSql);
       for (let i = 0; i < termsToCheck; i++) {
         try {
-          const hitSessions = termStmt.all(ftsTerms[i]) as Array<{ sessionId: string }>;
+          const hitSessions = covStmt.all(ftsTerms[i], ...sessionIds) as Array<{
+            sessionId: string;
+          }>;
           for (const hs of hitSessions) {
-            const agg = bySession.get(hs.sessionId);
-            if (agg) agg.matchedTerms.push(terms[i]);
+            bySession.get(hs.sessionId)?.matchedTermSet.add(terms[i]);
           }
         } catch {
           // Ignore individual malformed term
@@ -1589,8 +1842,6 @@ export class LogIndex {
     }
 
     // Hydrate session metadata for all matched sessions in one query.
-    const sessionIds = [...bySession.keys()];
-    const placeholders = sessionIds.map(() => "?").join(",");
     const metaRows = db
       .prepare(
         `SELECT id, name, cwd, project, started_at AS startedAt, updated_at AS updatedAt, turns
@@ -1609,16 +1860,22 @@ export class LogIndex {
 
     const candidates: SessionCandidate[] = [];
     for (const agg of bySession.values()) {
-      agg.scores.sort((a, b) => b - a);
+      const rankedTurns = [...agg.turnBest.entries()].sort((a, b) => b[1].score - a[1].score);
+      const matchedTurns = rankedTurns.length;
       const top3Weighted =
-        (agg.scores[0] ?? 0) + 0.5 * (agg.scores[1] ?? 0) + 0.25 * (agg.scores[2] ?? 0);
-      const coverageRatio = termsToCheck > 0 ? agg.matchedTerms.length / termsToCheck : 1;
-      const densityBoost = 0.5 * Math.log2(1 + agg.matchedTurns);
+        (rankedTurns[0]?.[1].score ?? 0) +
+        0.5 * (rankedTurns[1]?.[1].score ?? 0) +
+        0.25 * (rankedTurns[2]?.[1].score ?? 0);
+      // Preserve query term order in matchedTerms
+      const matchedTerms = terms.slice(0, termsToCheck).filter((t) => agg.matchedTermSet.has(t));
+      const coverageRatio = termsToCheck > 0 ? matchedTerms.length / termsToCheck : 1;
+      const densityBoost = 0.5 * Math.log2(1 + matchedTurns);
       const score = Number(((1 + 2 * coverageRatio) * top3Weighted + densityBoost).toFixed(3));
       const meta = metaById.get(agg.sessionId);
 
-      let matchSummary = agg.topSnippets
-        .map((s) => `[seq ${s.seq}] ${s.snippet.replace(/\s+/g, " ").trim()}`)
+      let matchSummary = rankedTurns
+        .slice(0, 2)
+        .map(([seq, info]) => `[seq ${seq}] ${info.snippet.replace(/\s+/g, " ").trim()}`)
         .join(" | ");
       if (matchSummary.length > 400) {
         matchSummary = `${sliceUtf16HeadSafe(matchSummary, 397)}…`;
@@ -1631,12 +1888,12 @@ export class LogIndex {
         project: meta?.project ?? null,
         startedAt: meta?.startedAt ?? null,
         updatedAt: meta?.updatedAt ?? null,
-        totalTurns: Number(meta?.turns ?? agg.matchedTurns),
+        totalTurns: Number(meta?.turns ?? matchedTurns),
         score,
-        matchedTurns: agg.matchedTurns,
-        matchedTerms: agg.matchedTerms,
+        matchedTurns,
+        matchedTerms,
         seqRange: [agg.minSeq, agg.maxSeq],
-        bestSeq: agg.bestSeq,
+        bestSeq: rankedTurns[0]?.[0] ?? agg.minSeq,
         matchSummary,
       });
     }

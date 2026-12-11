@@ -199,8 +199,10 @@ async function deltaSync(index: LogIndex): Promise<void> {
 export interface ToolHandlers {
   sessions_list(params: {
     project?: string;
+    cwd?: string;
     name_contains?: string;
     since?: string;
+    until?: string;
     limit?: number;
   }): Promise<ToolContentResult>;
   sessions_search(params: {
@@ -232,8 +234,10 @@ export function createToolHandlers(index: LogIndex): ToolHandlers {
         await deltaSync(index);
         const rows = index.listSessions({
           project: params.project,
+          cwd: params.cwd,
           nameContains: params.name_contains,
           since: params.since,
+          until: params.until,
           limit: params.limit,
         });
         return textResult({ count: rows.length, sessions: rows }, { count: rows.length });
@@ -375,10 +379,10 @@ export function registerLogMemoryTools(pi: ExtensionAPI, index: LogIndex): void 
     name: "sessions_list",
     label: "List Past Sessions",
     description:
-      "Enumerate past pi sessions (indexed from ~/.pi/agent/sessions JSONL logs) with metadata: id, cwd, project, name, started/updated timestamps, turn counts, and branchCount. Filter by project, name substring, or 'since' (ISO timestamp). Sorted most-recently-updated first.",
+      "Enumerate past pi sessions (indexed from ~/.pi/agent/sessions JSONL logs) with metadata: id, cwd, project, name, started/updated timestamps, turn counts, and branchCount. Filter by project slug, cwd substring, name substring, or date range (since/until ISO timestamps). Sorted most-recently-updated first.",
     promptSnippet: "List past pi sessions with metadata and filters",
     promptGuidelines: [
-      "Use sessions_list to orient across past pi sessions by project, name, or date before searching or reading specific sessions.",
+      "Use sessions_list to orient across past pi sessions by project, cwd, name, or date range before searching or reading specific sessions.",
     ],
     annotations: READ_ONLY_ANNOTATIONS,
     parameters: Type.Object({
@@ -388,11 +392,19 @@ export function registerLogMemoryTools(pi: ExtensionAPI, index: LogIndex): void 
             "Exact project slug (sessions dir name, e.g. --Users-x-work--). Discover via schema_info in sessions_query.",
         }),
       ),
+      cwd: Type.Optional(
+        Type.String({
+          description: "Substring match on session working directory (cwd), e.g. /work/my-repo.",
+        }),
+      ),
       name_contains: Type.Optional(
         Type.String({ description: "Substring match on session name (set via /name)." }),
       ),
       since: Type.Optional(
         Type.String({ description: "Only sessions updated at/after this ISO timestamp." }),
+      ),
+      until: Type.Optional(
+        Type.String({ description: "Only sessions updated at/before this ISO timestamp." }),
       ),
       limit: Type.Optional(Type.Number({ description: "Max rows (default 50, max 500)." })),
     }),

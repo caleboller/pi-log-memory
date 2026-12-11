@@ -127,6 +127,16 @@ test("FIND-01: all 25 audit checklist secrets, toolCall args, metadata, and stra
             name: "http_request",
             arguments: { password: "ToolCallSecretPassword99", api_key: "ToolCallDummyApiKey12345678" },
           },
+          {
+            type: "toolCall",
+            name: "write_file",
+            arguments: {
+              path: ".env",
+              content:
+                'OPENAI_API_KEY="ToolCallEscapedEnvKey987654"\nDB_PASSWORD="ToolCallEscapedDbPass99"\nCLOUDFLARE_API_TOKEN=ToolCallCfApiToken12345678\nPRIVATE_KEY="ToolCallPrivateKeyVal99"\n',
+              nestedJson: JSON.stringify({ password: "ToolCallNestedJsonPass99", api_token: "ToolCallNestedToken12345" }),
+            },
+          },
         ],
       },
     }),
@@ -182,6 +192,12 @@ test("FIND-01: all 25 audit checklist secrets, toolCall args, metadata, and stra
       }
       assert.equal(turnsText.includes("ToolCallSecretPassword99"), false);
       assert.equal(turnsText.includes("ToolCallDummyApiKey12345678"), false);
+      assert.equal(turnsText.includes("ToolCallEscapedEnvKey987654"), false);
+      assert.equal(turnsText.includes("ToolCallEscapedDbPass99"), false);
+      assert.equal(turnsText.includes("ToolCallCfApiToken12345678"), false);
+      assert.equal(turnsText.includes("ToolCallPrivateKeyVal99"), false);
+      assert.equal(turnsText.includes("ToolCallNestedJsonPass99"), false);
+      assert.equal(turnsText.includes("ToolCallNestedToken12345"), false);
       assert.equal(turnsText.includes("MIIEtruncLeakBody9876543210ABCDEF"), false);
       assert.equal(sess.name.includes("MetaLeakPass99"), false);
       assert.equal(sess.name.includes("MetaLeakKey1234567890"), false);
@@ -480,6 +496,10 @@ test("FIND-05 & FIND-06: Layer 2 blocks quoted load_extension, pragma_* TVFs, RE
     "SELECT hex(zeroblob(1000000))",
     'SELECT "zeroblob"(1000000)',
     "SELECT randomblob(1000000)",
+    "SELECT length(printf('%10000000s', 'a'))",
+    'SELECT "printf"(\'%10000000s\', \'a\')',
+    "SELECT length(format('%10000000s', 'a'))",
+    'SELECT "format"(\'%10000000s\', \'a\')',
   ];
   for (const sql of blocked) {
     assert.equal(validateReadonlySql(sql).ok, false, `expected BLOCKED: ${sql}`);

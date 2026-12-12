@@ -2,6 +2,11 @@
 
 All notable changes to `pi-log-memory` will be documented in this file.
 
+## [0.3.1] - 2026-12-12
+
+### Documentation
+- Added head-to-head benchmark results comparing `pi-log-memory` against `pi-memory@0.4.2` + `@tobilu/qmd@2.9.0` (both curated daily summaries and raw verbatim transcript upper bound, across Qwen4-35B and Gemini 4 Neon) to `README.md` and `docs/WRITE-UP.md` (§5.5). No runtime code changes from `0.3.0`.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

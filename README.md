@@ -1,5 +1,8 @@
 # pi-log-memory
 
+> [!NOTE]
+> Active development has moved to the unified monorepo: **[caleboller/log-memory](https://github.com/caleboller/log-memory)** ([`packages/pi`](https://github.com/caleboller/log-memory/tree/main/packages/pi)), where `pi-log-memory` and `claude-log-memory` share a single zero-dependency core engine. npm publishes for `pi-log-memory` continue from that repository.
+
 **Give your [pi](https://pi.dev) coding agent memory — by searching its own session logs instead of compressing them.**
 
 A zero-dependency pi extension that indexes your agent's immutable session logs into SQLite FTS5 and exposes four read-only tools: full-text search, verbatim windows, and strictly read-only SQL. No fact extraction, no vector embeddings, no background summarization. Compression is deferred until query time, when the query is known.

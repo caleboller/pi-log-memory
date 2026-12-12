@@ -8,17 +8,21 @@ The design follows [*The bitter lesson for agent memory*](https://hatchery.build
 
 ## Benchmarked, not just built
 
-We measured this system against a stateless baseline, an engineered memory stack (pi-hermes-memory), another log-search implementation (pi-session-search), and manual curation (AGENTS.md), on a LoCoMo-derived benchmark (272 pi session files, 5,882 turns, stratified question slices, blinded frontier-judge grading), across a local 35B model and a frontier model:
+We measured this system against a stateless baseline, the most popular pi memory extension (`pi-memory` + `qmd` semantic/hybrid search), an engineered memory stack (`pi-hermes-memory`), another log-search implementation (`pi-session-search`), and manual curation (`AGENTS.md`), on a LoCoMo-derived benchmark (272 pi session files, 5,882 turns, stratified question slices, blinded frontier-judge grading), across a local 35B model and a frontier model:
 
 | Memory system | Local 35B (Qwen4) | Frontier (Gemini 4 Neon) |
 |---|---|---|
 | Stateless | 10% | 10% |
-| **pi-log-memory v2** | **78% (#1, and most efficient)** | **92%** |
+| **pi-log-memory (v2 / 0.3.0)** | **78–80% (most efficient)** | **90–92%** |
+| pi-memory (daily summaries + qmd)\* | 54% | 74% |
+| pi-memory (raw logs + qmd, upper bound)\* | 82% | 80% |
 | pi-hermes-memory (engineered) | 44% | 90% |
 | pi-session-search (log search) | 72–74% | 94% |
 | AGENTS.md curation | 68% | 70% |
 
-Full methodology, the scaling curve, the design-decision log, and the honest limits: **[docs/WRITE-UP.md](docs/WRITE-UP.md)**.
+\*`pi-memory@0.4.2` + `qmd@2.9.0` (full BM25, vector embeddings, and reranker enabled in an isolated sandbox) was evaluated in a follow-up blinded batch calibrated against `pi-log-memory` and `AGENTS.md`: natively over curated daily summaries (`54%` / `74%`) and as an upper bound with full verbatim transcripts stuffed into its daily logs (`82%` / `80%`). Keeping raw logs jumped `pi-memory` +28 points on Qwen4; even on raw logs with three local GGUF models, `pi-log-memory` beat it by +10–12 points on Neon (`93.8–95.8%` vs `83.3%` on valid-24) with zero dependencies and ~35× faster indexing (while `pi-memory`'s compact 4-line chunks used fewer tokens).
+
+Full methodology, the scaling curve, the `pi-memory` 2×2 breakdown, the design-decision log, and the honest limits: **[docs/WRITE-UP.md](docs/WRITE-UP.md)**.
 
 ## Install
 

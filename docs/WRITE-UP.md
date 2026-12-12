@@ -139,6 +139,38 @@ Session-level fallback (D9) raised accuracy on **both** models (+6 to +8 points)
 
 We publish the regression because the project's rule from day one applies to itself: **measure, don't hope.**
 
+### 5.5 Head-to-head vs `pi-memory` (`qmd` semantic/hybrid search)
+
+In a follow-up evaluation (post-v0.3.0), we benchmarked **`pi-memory@0.4.2`** — the most popular pi memory extension — with full **`@tobilu/qmd@2.9.0`** search enabled (`keyword` BM25, `semantic` vector search via `embeddinggemma-300M`, and `deep` hybrid + reranking via `Qwen3-Reranker-0.6B` & `qmd-query-expansion-1.7B`), completely sandboxed (`PI_MEMORY_DIR`, `QMD_CONFIG_DIR`, `XDG_CACHE_HOME`, `INDEX_PATH`, `PI_MEMORY_EXIT_SUMMARY=0`, `PI_MEMORY_QMD_UPDATE=off`, pre-warmed model cache, `timeout=120s`, `100/100` questions succeeded with zero errors).
+
+Because `pi-memory` stores curated markdown (`daily/YYYY-MM-DD.md` + `MEMORY.md`) rather than indexing `~/.pi/agent/sessions/*.jsonl`, we tested **both** configurations to separate storage architecture from search engine:
+
+1. **Native (`pi-memory` daily summaries + `qmd`):** dated `event_summary` bullets in `daily/YYYY-MM-DD.md` + a speaker directory in `MEMORY.md` (same blind curation source as `AGENTS.md`).
+2. **Upper bound (`pi-memory` raw logs + `qmd`):** all 272 verbatim session transcripts (5,882 turns) written into `daily/YYYY-MM-DD.md` and embedded with `qmd` (518 vectors).
+
+All 5 cells per model row (`pi-log-memory` v2, `pi-log-memory` 0.3.0, `pi-memory` summaries, `pi-memory` raw, and `AGENTS.md` calibration anchor) were graded together in a single randomized blind batch by `gemini-4-neon`:
+
+| System (Local 35B: Qwen4-35B-A3B) | Strict (n=25) | Valid-24\* | Adv Grounded | Avg Tools | Avg Wall | Tokens | Index Build |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **pi-log-memory v2 / 0.3.0** | **80.0%** | **83.3%** | 100% | **3.48–3.96** | **14.5–15.6s** | 721–930K | **170 ms** (0 deps) |
+| pi-memory (raw logs + qmd) | **82.0%** | **85.4%** | 100% | 4.88 | 18.3s | **560K** | 6.2s (+3 GGUFs) |
+| pi-memory (daily summaries + qmd) | 54.0% | 52.1% | 80% | 8.76 | 25.7s | 824K | 7.2s (+3 GGUFs) |
+| AGENTS.md (same summaries, static) | 66.0% | 64.6% | 80% | 0.00 | 4.2s | 394K | static |
+
+| System (Frontier: Gemini 4 Neon) | Strict (n=25) | Valid-24\* | Adv Grounded | Avg Tools | Avg Wall | Tokens | Index Build |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **pi-log-memory v2 / 0.3.0** | **90.0–92.0%** | **93.8–95.8%** | 100% | **3.92–4.00** | **13.6–15.0s** | 738–852K | **170 ms** (0 deps) |
+| pi-memory (raw logs + qmd) | 80.0% | 83.3% | 100% | 5.28 | 17.3s | **439K** | 6.2s (+3 GGUFs) |
+| pi-memory (daily summaries + qmd) | 74.0% | 72.9% | 80% | 8.08 | 23.6s | 542K | 7.2s (+3 GGUFs) |
+| AGENTS.md (same summaries, static) | 70.0% | 68.8% | 80% | 0.00 | 7.2s | 397K | static |
+
+*\*`Valid-24` excludes `locomo-q045`, whose gold label in LoCoMo is a known annotation defect derived from `event_summary` (both summary systems scored `1.0` on `q045`, while all three raw-log systems found the true conversation date and scored `0.0`).*
+
+**What this controlled 2×2 proves:**
+- **The Bitter Lesson replicates inside a single tool.** Adding vector embeddings, query expansion, and neural reranking over lossy daily summaries still scored `54%` (Qwen4) and `74%` (Neon) — trailing `pi-log-memory` by **26 points** on Qwen4 and **16–18 points** on Neon (and on Qwen4, losing even to static `AGENTS.md` over the identical summaries while spending `8.76` tool calls and `25.7s` per question). Simply replacing summaries with raw transcripts inside `pi-memory` jumped Qwen4 by **+28 points** (`54% → 82%`) and Neon by **+10.4 points** on valid-24 (`72.9% → 83.3%`).
+- **Even on identical raw transcripts, search ergonomics beat heavyweight ML stacks at the frontier.** With zero runtime dependencies and ~35× faster indexing (`170 ms` vs `6.2s` + 3 local GGUF models), `pi-log-memory` still beat `pi-memory (raw + qmd)` by **+10–12 points** on Neon (`93.8–95.8%` vs `83.3%` valid-24), with fewer tool calls (`3.9–4.0` vs `5.28`) and lower latency (`13.6–15.0s` vs `17.3s`), driven by session-level fallback and structured SQL/windowed session reads.
+- **Honest credit to `pi-memory` + `qmd`:** on Qwen4 with raw transcripts, `pi-memory` matched `pi-log-memory` within 0.5 questions (`82%` vs `80%`), and `qmd`'s compact 4-line search hunks used **22–40% fewer tokens** (`560K` / `439K` vs `721–930K` / `738–852K`) than `pi-log-memory`'s 50-turn verbatim reads. Both models actively used `qmd`'s semantic/deep modes (Qwen4: 97 keyword / 46 semantic / 16 deep on summary, 56 / 26 / 9 on raw; Neon: 127 / 19 on summary, 74 / 11 on raw).
+
 ## 6. Limitations (read this part twice)
 
 - **n=25 per end-to-end cell.** Two-question swings move percentages 8 points. The +46pp hermes swing and the +2pp curation ceiling are far outside noise; the 92-vs-94% frontier gap is *not* conclusively significant.
